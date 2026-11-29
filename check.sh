@@ -139,7 +139,7 @@ if [ "$LOGGED_IN" != 1 ]; then
 else
   ok "logged in to qBittorrent"
   prefs="$(curl -s -m 15 -b "$COOKIE" -H "Referer: $QBIT_URL" "$QBIT_URL/api/v2/app/preferences")"
-  val() { echo "$prefs" | grep -o "\"$1\":[^,}]*" | head -1 | cut -d: -f2- | tr -d '"'; }
+  val() { echo "$prefs" | grep -Eo "\"$1\":[[:space:]]*[^,}]*" | head -1 | cut -d: -f2- | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '"'; }
 
   sp="$(val save_path)"
   case "$sp" in /data/torrents*) ok "default save path = $sp" ;; *) bad "default save path = '$sp' (want /data/torrents)" ;; esac
@@ -165,7 +165,7 @@ else
   else
     ok "no category points at /downloads"
   fi
-  old="$(curl -s -m 15 -b "$COOKIE" -H "Referer: $QBIT_URL" "$QBIT_URL/api/v2/torrents/info" | grep -o '"save_path":"/downloads[^"]*"' | sort -u | head -3)"
+  old="$(curl -s -m 15 -b "$COOKIE" -H "Referer: $QBIT_URL" "$QBIT_URL/api/v2/torrents/info" | grep -Eo '"save_path":[[:space:]]*"/downloads[^"]*"' | sort -u | head -3)"
   if [ -n "$old" ]; then
     bad "some existing torrents are still saved under /downloads (right-click -> Set location -> /data/torrents)"
   else
@@ -182,21 +182,21 @@ check_arr() { # $1=name $2=port $3=expected_root
     bad "$app config.xml not readable at $cfg"
     return
   fi
-  key="$(sed -n 's/.*<ApiKey>\([^<]*\)<\/ApiKey>.*/\1/p' "$cfg" | head -1)"
+  key="$(sed -n 's/.*<ApiKey>\([^<]*\)<\/ApiKey>.*/\1/p' "$cfg" | head -1 | tr -d '\r\n')"
   if [ -z "$key" ]; then
     bad "$app API key not found in $cfg"
     return
   fi
   rf="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/rootfolder" || true)"
-  if echo "$rf" | grep -q "\"path\":\"$root\""; then
+  if echo "$rf" | grep -Eq "\"path\":[[:space:]]*\"$root\""; then
     ok "$app root folder = $root"
   else
     bad "$app missing root folder $root"
   fi
   dc="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/downloadclient" || true)"
-  if echo "$dc" | grep -q '"implementation":"QBittorrent"'; then
+  if echo "$dc" | grep -Eq '"implementation":[[:space:]]*"QBittorrent"'; then
     ok "$app has qBittorrent download client"
-    if echo "$dc" | grep -q '"removeCompletedDownloads":true'; then
+    if echo "$dc" | grep -Eq '"removeCompletedDownloads":[[:space:]]*true'; then
       ok "$app Remove Completed downloads is ON"
     else
       bad "$app Remove Completed downloads is OFF (Settings -> Download Clients -> qBittorrent)"
