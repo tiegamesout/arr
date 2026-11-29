@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot installer for the *arr stack (PIA VPN killswitch edition):
-# gluetun, qBittorrent, vpn-watchdog, Prowlarr, Radarr, Sonarr, Tautulli, Portainer
+# gluetun, qBittorrent, vpn-watchdog, FlareSolverr, Prowlarr, Radarr, Sonarr, Tautulli, Portainer
 set -euo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/tiegamesout/arr/main"
@@ -104,6 +104,7 @@ say "Done! Open these in your browser:"
 cat <<DONEEND
   qBittorrent : http://$IP:8080   (temp password: docker logs qbittorrent)
   Prowlarr    : http://$IP:9696
+  FlareSolverr: http://$IP:8191   (no UI; used by Prowlarr)
   Radarr      : http://$IP:7878
   Sonarr      : http://$IP:8989
   Tautulli    : http://$IP:8181
