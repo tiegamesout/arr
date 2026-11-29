@@ -85,7 +85,7 @@ setup_smb_offload() {
     auth_opt="credentials=$creds_file"
   fi
 
-  fstab_line="$smb_share $mount_point cifs $auth_opt,uid=$(id -u),gid=$(id -g),file_mode=0775,dir_mode=0775,iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
+  fstab_line="$smb_share $mount_point cifs$auth_opt,uid=$(id -u),gid=$(id -g),file_mode=0775,dir_mode=0775,iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
   if ! grep -Fq "$mount_point" /etc/fstab; then
     echo "$fstab_line" | sudo tee -a /etc/fstab >/dev/null
     echo "Added SMB mount to /etc/fstab"
@@ -95,9 +95,9 @@ setup_smb_offload() {
 
   sudo systemctl daemon-reload 2>/dev/null || true
   if ! mountpoint -q "$mount_point"; then
-    sudo mount "$mount_point" || { echo "Failed to mount $smb_share at $mount_point. Check IP/share/credentials." >&2; exit 1; }
+    sudo mount "$mount_point" || { echo "Failed to mount $smb_share at$mount_point. Check IP/share/credentials." >&2; exit 1; }
   fi
-  echo "Mounted $smb_share -> $mount_point"
+  echo "Mounted $smb_share ->$mount_point"
   mkdir -p "$mount_point/Movies" "$mount_point/TV"
   REMOTE_MOUNT="$mount_point"
 }
@@ -115,7 +115,7 @@ else
   DATA_DIR="${DATA_DIR%/}"
 
   USE_SMB="$(ask 'Transfer finished downloads to a separate Plex/Jellyfin/NAS SMB share and delete local copies? (y/n)' 'n')"
-  if [ "${USE_SMB,,}" = "y" ] || [ "${USE_SMB,,}" = "yes" ]; then
+  if [ "${USE_SMB,,}" = "y" ] \vert{}\vert{} [ "${USE_SMB,,}" = "yes" ]; then
     setup_smb_offload
   fi
 fi
@@ -128,7 +128,7 @@ if [ -n "$REMOTE_MOUNT" ]; then
   mkdir -p "$REMOTE_MOUNT/Movies" "$REMOTE_MOUNT/TV"
 fi
 # Seerr runs as user 1000 inside its container and must own its config folder
-sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
+sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null \vert{}\vert{} chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
 # --- 3. Compose file (+ override for IPv4-only Prowlarr/FlareSolverr & SMB) -
 say "Downloading docker-compose.yml"
@@ -182,7 +182,7 @@ else
   PIA_PF="$(ask 'Enable PIA port forwarding? (on/off)' 'off')"
   LAN_SUBNETS="$(ask 'Your LAN subnet(s), comma separated' '192.168.0.0/16,172.16.0.0/12')"
 
-  if [ -z "$PIA_USER" ] || [ -z "$PIA_PASSWORD" ]; then
+  if [ -z "$PIA_USER" ] \vert{}\vert{} [ -z "$PIA_PASSWORD" ]; then
     echo "PIA username/password are required (gluetun can't connect without them)." >&2
     exit 1
   fi
@@ -239,13 +239,13 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 qbit_login() { # $1 = password
   local raw
-  raw="$(curl -s -m 10 -w $'\n%{http_code}' -c "$COOKIE" -H "Referer: $QBIT_URL" \
+  raw="$(curl -s -m 10 -w$'\n%{http_code}' -c "$COOKIE" -H "Referer: $QBIT_URL" \
     --data-urlencode "username=admin" --data-urlencode "password=$1" \
     "$QBIT_URL/api/v2/auth/login" || true)"
   LAST_CODE="${raw##*$'\n'}"
-  LAST_LOGIN="${raw%$'\n'*}"
+  LAST_LOGIN="${raw\%$'\n'*}"
   # qBittorrent 5.2+ returns HTTP 204 (empty body) on success; <5.2 returns HTTP 200 with "Ok."
-  [ "$LAST_CODE" = "204" ] || [ "$LAST_LOGIN" = "Ok." ]
+  [ "$LAST_CODE" = "204" ] \vert{}\vert{} [ "$LAST_LOGIN" = "Ok." ]
 }
 
 is_qbit_banned() {
@@ -259,7 +259,7 @@ configure_qbittorrent() {
   say "Configuring qBittorrent automatically"
   local up=0 code
   for _ in $(seq 1 45); do
-    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$QBIT_URL/" || true)"
+    code="$(curl -s -o /dev/null -m 5 -w '\%{http_code}' "$QBIT_URL/" || true)"
     case "$code" in 200|401|403) up=1; break;; esac
     sleep 4
   done
@@ -284,14 +284,14 @@ configure_qbittorrent() {
   elif ! is_qbit_banned && [ -n "$temp" ] && qbit_login "$temp"; then
     ok=1
   elif ! is_qbit_banned; then
-    echo "Couldn't log in automatically (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP ${LAST_CODE:-none})."
+    echo "Couldn't log in automatically (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP${LAST_CODE:-none})."
     cur="$(ask_secret 'Enter your current qBittorrent password (or press Enter to skip)')"
     if [ -n "$cur" ]; then
       if qbit_login "$cur"; then
         ok=1
         want="$cur"
       else
-        echo "Login with entered password failed (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP ${LAST_CODE:-none})."
+        echo "Login with entered password failed (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP${LAST_CODE:-none})."
       fi
     fi
   fi
@@ -312,7 +312,7 @@ configure_qbittorrent() {
 
   local trackers=""
   if curl -fsSL "$REPO_RAW/trackers.txt" -o "$INSTALL_DIR/trackers.txt"; then
-    trackers="$(sed 's/\r$//' "$INSTALL_DIR/trackers.txt" | sed ':a;N;$!ba;s/\n/\\n/g')"
+    trackers="$(sed 's/\r$//' "$INSTALL_DIR/trackers.txt" \vert{} sed ':a;N;$!ba;s/\n/\\n/g')"
   fi
 
   # When SMB offload is enabled, stop torrents once seeding limit is reached so Radarr/Sonarr delete the local files
@@ -328,7 +328,7 @@ configure_qbittorrent() {
     --data-urlencode "json=$json" "$QBIT_URL/api/v2/app/setPreferences" || true)"
   rm -f "$COOKIE"
 
-  if [ "$code2" = "200" ] || [ "$code2" = "204" ]; then
+  if [ "$code2" = "200" ] \vert{}\vert{} [ "$code2" = "204" ]; then
     ( umask 077; printf '%s' "$want" > "$QBIT_PW_FILE" )
     echo "qBittorrent set up: save path /data/torrents, extension blacklist enabled, trackers added, VPN interface tun0, password saved."
     if [ -n "$REMOTE_MOUNT" ]; then
@@ -344,7 +344,7 @@ arr_api_key() { # $1 = app folder name (radarr, sonarr, prowlarr)
   local cfg="$CONFIG_DIR/$1/config.xml"
   for _ in $(seq 1 30); do
     if [ -r "$cfg" ] && grep -q '<ApiKey>' "$cfg"; then
-      sed -n 's/.*<ApiKey>\([^<]*\)<\/ApiKey>.*/\1/p' "$cfg" | head -1
+      sed -n 's/.*<ApiKey>\([^<]*\)<\/ApiKey>.*/\1/p' "$cfg" | head -1 | tr -d '\r\n'
       return 0
     fi
     sleep 2
@@ -373,7 +373,7 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
 
   # 1. Root folder
   existing="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/rootfolder" || true)"
-  if echo "$existing" | grep -q "\"path\":\"$root_path\""; then
+  if echo "$existing" | grep -Eq "\"path\":[[:space:]]*\"$root_path\""; then
     echo "  $app: root folder $root_path already set"
   else
     code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
@@ -387,7 +387,7 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
   # 2. qBittorrent download client (removeCompletedDownloads=true deletes local files after seeding)
   if [ -n "$qbit_pw" ]; then
     existing="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/downloadclient" || true)"
-    if echo "$existing" | grep -q '"implementation":"QBittorrent"'; then
+    if echo "$existing" | grep -Eq '"implementation":[[:space:]]*"QBittorrent"'; then
       echo "  $app: qBittorrent download client already configured"
     else
       local pw_esc payload
@@ -408,7 +408,7 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
     local tok_esc notify_payload
     tok_esc="$(json_escape "$MEDIA_TOKEN")"
     if [ "$MEDIA_SERVER" = "plex" ]; then
-      if echo "$existing" | grep -q '"implementation":"PlexServer"'; then
+      if echo "$existing" | grep -Eq '"implementation":[[:space:]]*"PlexServer"'; then
         echo "  $app: Plex notification already configured"
       else
         notify_payload="{\"onDownload\":true,\"onUpgrade\":true,\"onRename\":true,\"name\":\"Plex\",\"implementation\":\"PlexServer\",\"configContract\":\"PlexServerSettings\",\"tags\":[],\"fields\":[{\"name\":\"host\",\"value\":\"$MEDIA_HOST\"},{\"name\":\"port\",\"value\":${MEDIA_PORT:-32400}},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"authToken\",\"value\":\"$tok_esc\"},{\"name\":\"updateLibrary\",\"value\":true},{\"name\":\"mapFrom\",\"value\":\"\"},{\"name\":\"mapTo\",\"value\":\"\"}]}"
@@ -420,7 +420,7 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
           || echo "  $app: could not connect Plex (HTTP $code — check IP/token and ensure libraries exist)"
       fi
     elif [ "$MEDIA_SERVER" = "jellyfin" ]; then
-      if echo "$existing" | grep -q '"implementation":"MediaBrowser"'; then
+      if echo "$existing" | grep -Eq '"implementation":[[:space:]]*"MediaBrowser"'; then
         echo "  $app: Jellyfin notification already configured"
       else
         notify_payload="{\"onDownload\":true,\"onUpgrade\":true,\"onRename\":true,\"name\":\"Jellyfin\",\"implementation\":\"MediaBrowser\",\"configContract\":\"MediaBrowserSettings\",\"tags\":[],\"fields\":[{\"name\":\"host\",\"value\":\"$MEDIA_HOST\"},{\"name\":\"port\",\"value\":${MEDIA_PORT:-8096}},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"apiKey\",\"value\":\"$tok_esc\"},{\"name\":\"notify\",\"value\":true},{\"name\":\"updateLibrary\",\"value\":true}]}"
@@ -436,7 +436,7 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
 }
 
 configure_prowlarr() {
-  local pkey rkey skey existing code tag_id
+  local pkey rkey skey existing code tag_json tag_id
   pkey="$(arr_api_key "prowlarr")"
   if [ -z "$pkey" ] || ! arr_wait 9696 "v1" "$pkey"; then
     echo "  prowlarr: not ready yet (skipping; re-run installer later to auto-configure)"
@@ -445,16 +445,15 @@ configure_prowlarr() {
 
   # 1. FlareSolverr proxy
   existing="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/indexerProxy" || true)"
-  if echo "$existing" | grep -q '"implementation":"FlareSolverr"'; then
+  if echo "$existing" | grep -Eq '"implementation":[[:space:]]*"FlareSolverr"'; then
     echo "  prowlarr: FlareSolverr already configured"
   else
     curl -s -m 10 -o /dev/null -X POST -H "X-Api-Key: $pkey" -H "Content-Type: application/json" \
       -d '{"label":"flaresolverr"}' "http://127.0.0.1:9696/api/v1/tag" || true
-    tag_id="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" \
-      | grep -o '{"label":"flaresolverr","id":[0-9]*}' | grep -o '[0-9]*' | head -1 || true)"
+    tag_json="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" | tr -d ' \n\r\t' || true)"
+    tag_id="$(echo "$tag_json" | grep -o '{"label":"flaresolverr","id":[0-9]*}' | grep -o '[0-9]*' | head -1 || true)"
     if [ -z "$tag_id" ]; then
-      tag_id="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" \
-        | grep -o '{"id":[0-9]*,"label":"flaresolverr"}' | grep -o '[0-9]*' | head -1 || true)"
+      tag_id="$(echo "$tag_json" | grep -o '{"id":[0-9]*,"label":"flaresolverr"}' | grep -o '[0-9]*' | head -1 || true)"
     fi
     local tags_json="[]"
     if [ -n "$tag_id" ]; then
@@ -473,7 +472,7 @@ configure_prowlarr() {
   existing="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/applications" || true)"
   rkey="$(arr_api_key "radarr")"
   if [ -n "$rkey" ]; then
-    if echo "$existing" | grep -q '"implementation":"Radarr"'; then
+    if echo "$existing" | grep -Eq '"implementation":[[:space:]]*"Radarr"'; then
       echo "  prowlarr: Radarr app already connected"
     else
       code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
@@ -488,7 +487,7 @@ configure_prowlarr() {
 
   skey="$(arr_api_key "sonarr")"
   if [ -n "$skey" ]; then
-    if echo "$existing" | grep -q '"implementation":"Sonarr"'; then
+    if echo "$existing" | grep -Eq '"implementation":[[:space:]]*"Sonarr"'; then
       echo "  prowlarr: Sonarr app already connected"
     else
       code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
