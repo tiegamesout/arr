@@ -52,7 +52,7 @@ case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting wit
 
 say "Creating folders"
 mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer,seerr}
-mkdir -p "$DATA_DIR"/torrents/incomplete "$DATA_DIR"/Movies "$DATA_DIR"/TV
+mkdir -p "$DATA_DIR"/torrents/{incomplete,radarr,tv-sonarr,sonarr} "$DATA_DIR"/Movies "$DATA_DIR"/TV
 # Seerr runs as user 1000 inside its container and must own its config folder
 sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
