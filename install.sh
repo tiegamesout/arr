@@ -195,6 +195,142 @@ configure_qbittorrent() {
   fi
 }
 
+# --- *arr auto-config (Root Folders, qBittorrent client, Prowlarr links) ---
+arr_api_key() { # $1 = app folder name (radarr, sonarr, prowlarr)
+  local cfg="$CONFIG_DIR/$1/config.xml"
+  for _ in $(seq 1 30); do
+    if [ -r "$cfg" ] && grep -q '<ApiKey>' "$cfg"; then
+      sed -n 's/.*<ApiKey>\([^<]*\)<\/ApiKey>.*/\1/p' "$cfg" | head -1
+      return 0
+    fi
+    sleep 2
+  done
+  echo ""
+}
+
+arr_wait() { # $1 = port, $2 = api version (v3 or v1), $3 = api key
+  for _ in $(seq 1 30); do
+    if curl -sf -m 5 -H "X-Api-Key: $3" "http://127.0.0.1:$1/api/$2/system/status" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=prio_recent $7=prio_older $8=qbit_pw
+  local app="$1" port="$2" root_path="$3" cat_field="$4" cat_val="$5" prio_r="$6" prio_o="$7" qbit_pw="$8"
+  local key existing code
+  key="$(arr_api_key "$app")"
+  if [ -z "$key" ] || ! arr_wait "$port" "v3" "$key"; then
+    echo "  $app: not ready yet (skipping; re-run installer later to auto-configure)"
+    return 0
+  fi
+
+  # 1. Root folder
+  existing="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/rootfolder" || true)"
+  if echo "$existing" | grep -q "\"path\":\"$root_path\""; then
+    echo "  $app: root folder $root_path already set"
+  else
+    code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+      -H "X-Api-Key: $key" -H "Content-Type: application/json" \
+      -d "{\"path\":\"$root_path\"}" "http://127.0.0.1:$port/api/v3/rootfolder" || true)"
+    [ "$code" = "201" ] || [ "$code" = "200" ] \
+      && echo "  $app: added root folder $root_path" \
+      || echo "  $app: could not add root folder $root_path (HTTP $code)"
+  fi
+
+  # 2. qBittorrent download client
+  if [ -n "$qbit_pw" ]; then
+    existing="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/downloadclient" || true)"
+    if echo "$existing" | grep -q '"implementation":"QBittorrent"'; then
+      echo "  $app: qBittorrent download client already configured"
+    else
+      local pw_esc payload
+      pw_esc="$(json_escape "$qbit_pw")"
+      payload="{\"enable\":true,\"protocol\":\"torrent\",\"priority\":1,\"removeCompletedDownloads\":true,\"removeFailedDownloads\":true,\"name\":\"qBittorrent\",\"implementation\":\"QBittorrent\",\"configContract\":\"QBittorrentSettings\",\"fields\":[{\"name\":\"host\",\"value\":\"gluetun\"},{\"name\":\"port\",\"value\":8080},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"urlBase\",\"value\":\"\"},{\"name\":\"username\",\"value\":\"admin\"},{\"name\":\"password\",\"value\":\"$pw_esc\"},{\"name\":\"$cat_field\",\"value\":\"$cat_val\"},{\"name\":\"$prio_r\",\"value\":0},{\"name\":\"$prio_o\",\"value\":0},{\"name\":\"initialState\",\"value\":0},{\"name\":\"sequentialOrder\",\"value\":false},{\"name\":\"firstAndLast\",\"value\":false},{\"name\":\"contentLayout\",\"value\":0}]}"
+      code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+        -H "X-Api-Key: $key" -H "Content-Type: application/json" \
+        -d "$payload" "http://127.0.0.1:$port/api/v3/downloadclient" || true)"
+      [ "$code" = "201" ] || [ "$code" = "200" ] \
+        && echo "  $app: added qBittorrent download client (category: $cat_val)" \
+        || echo "  $app: could not add qBittorrent client (HTTP $code)"
+    fi
+  fi
+}
+
+configure_prowlarr() {
+  local pkey rkey skey existing code tag_id
+  pkey="$(arr_api_key "prowlarr")"
+  if [ -z "$pkey" ] || ! arr_wait 9696 "v1" "$pkey"; then
+    echo "  prowlarr: not ready yet (skipping; re-run installer later to auto-configure)"
+    return 0
+  fi
+
+  # 1. FlareSolverr proxy
+  existing="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/indexerProxy" || true)"
+  if echo "$existing" | grep -q '"implementation":"FlareSolverr"'; then
+    echo "  prowlarr: FlareSolverr already configured"
+  else
+    curl -s -m 10 -o /dev/null -X POST -H "X-Api-Key: $pkey" -H "Content-Type: application/json" \
+      -d '{"label":"flaresolverr"}' "http://127.0.0.1:9696/api/v1/tag" || true
+    tag_id="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" \
+      | grep -o '{"label":"flaresolverr","id":[0-9]*}' | grep -o '[0-9]*' | head -1 || true)"
+    [ -z "$tag_id" ] && tag_id="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" \
+      | grep -o '{"id":[0-9]*,"label":"flaresolverr"}' | grep -o '[0-9]*' | head -1 || true)"
+    local tags_json="[]"
+    [ -n "$tag_id" ] && tags_json="[$tag_id]"
+    code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+      -H "X-Api-Key: $pkey" -H "Content-Type: application/json" \
+      -d "{\"name\":\"FlareSolverr\",\"implementation\":\"FlareSolverr\",\"configContract\":\"FlareSolverrSettings\",\"tags\":$tags_json,\"fields\":[{\"name\":\"host\",\"value\":\"http://flaresolverr:8191/\"},{\"name\":\"requestTimeout\",\"value\":60}]}" \
+      "http://127.0.0.1:9696/api/v1/indexerProxy" || true)"
+    [ "$code" = "201" ] || [ "$code" = "200" ] \
+      && echo "  prowlarr: added FlareSolverr proxy (tag: flaresolverr)" \
+      || echo "  prowlarr: could not add FlareSolverr (HTTP $code)"
+  fi
+
+  # 2. Connect Radarr & Sonarr
+  existing="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/applications" || true)"
+  rkey="$(arr_api_key "radarr")"
+  if [ -n "$rkey" ]; then
+    if echo "$existing" | grep -q '"implementation":"Radarr"'; then
+      echo "  prowlarr: Radarr app already connected"
+    else
+      code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+        -H "X-Api-Key: $pkey" -H "Content-Type: application/json" \
+        -d "{\"syncLevel\":\"fullSync\",\"name\":\"Radarr\",\"implementation\":\"Radarr\",\"configContract\":\"RadarrSettings\",\"tags\":[],\"fields\":[{\"name\":\"prowlarrUrl\",\"value\":\"http://prowlarr:9696\"},{\"name\":\"baseUrl\",\"value\":\"http://radarr:7878\"},{\"name\":\"apiKey\",\"value\":\"$rkey\"},{\"name\":\"syncCategories\",\"value\":[2000,2010,2020,2030,2040,2045,2050,2060,2070,2080]}]}" \
+        "http://127.0.0.1:9696/api/v1/applications" || true)"
+      [ "$code" = "201" ] || [ "$code" = "200" ] \
+        && echo "  prowlarr: connected Radarr" \
+        || echo "  prowlarr: could not connect Radarr (HTTP $code)"
+    fi
+  fi
+
+  skey="$(arr_api_key "sonarr")"
+  if [ -n "$skey" ]; then
+    if echo "$existing" | grep -q '"implementation":"Sonarr"'; then
+      echo "  prowlarr: Sonarr app already connected"
+    else
+      code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+        -H "X-Api-Key: $pkey" -H "Content-Type: application/json" \
+        -d "{\"syncLevel\":\"fullSync\",\"name\":\"Sonarr\",\"implementation\":\"Sonarr\",\"configContract\":\"SonarrSettings\",\"tags\":[],\"fields\":[{\"name\":\"prowlarrUrl\",\"value\":\"http://prowlarr:9696\"},{\"name\":\"baseUrl\",\"value\":\"http://sonarr:8989\"},{\"name\":\"apiKey\",\"value\":\"$skey\"},{\"name\":\"syncCategories\",\"value\":[5000,5010,5020,5030,5040,5045,5050,5060,5070,5080]}]}" \
+        "http://127.0.0.1:9696/api/v1/applications" || true)"
+      [ "$code" = "201" ] || [ "$code" = "200" ] \
+        && echo "  prowlarr: connected Sonarr" \
+        || echo "  prowlarr: could not connect Sonarr (HTTP $code)"
+    fi
+  fi
+}
+
+configure_arr_stack() {
+  say "Configuring Radarr, Sonarr, and Prowlarr automatically"
+  local qbit_pw=""
+  [ -f "$QBIT_PW_FILE" ] && qbit_pw="$(tr -d '\r\n' < "$QBIT_PW_FILE")"
+  configure_arr_app "radarr" 7878 "/data/Movies" "movieCategory" "radarr" "recentMoviePriority" "olderMoviePriority" "$qbit_pw"
+  configure_arr_app "sonarr" 8989 "/data/TV" "tvCategory" "tv-sonarr" "recentTvPriority" "olderTvPriority" "$qbit_pw"
+  configure_prowlarr
+}
+
 # --- 5. Start --------------------------------------------------------------
 say "Starting containers (first pull can take a few minutes)"
 cd "$INSTALL_DIR"
@@ -213,6 +349,7 @@ if [ "$STATUS" != "healthy" ]; then
 fi
 
 if [ "$STATUS" = "healthy" ]; then configure_qbittorrent; else echo "Skipping qBittorrent auto-config because the VPN isn't up. Fix the VPN, then re-run this installer."; fi
+configure_arr_stack
 
 QBIT_SHOW="$(cat "$QBIT_PW_FILE" 2>/dev/null || true)"
 
