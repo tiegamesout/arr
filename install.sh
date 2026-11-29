@@ -40,9 +40,14 @@ if ! $DOCKER compose version >/dev/null 2>&1; then
   exit 1
 fi
 
-# --- 2. Storage (Local folder OR SMB/NAS share) ----------------------------
-setup_smb_mount() {
-  say "SMB / NAS Share setup"
+# --- 2. Storage & Optional SMB Offload to Plex/Jellyfin VM -----------------
+REMOTE_MOUNT=""
+SEED_MINS=""
+
+setup_smb_offload() {
+  say "Remote SMB Offload (Plex / Jellyfin / NAS)"
+  echo "Downloads happen locally on this VM, then Radarr/Sonarr move completed"
+  echo "media to your SMB share and delete the local download once seeding ends."
   echo "Example share path: //192.168.0.50/media"
   local smb_share smb_user smb_pass mount_point creds_file fstab_line
   smb_share="$(ask 'SMB share path (//IP/share)' '')"
@@ -55,9 +60,10 @@ setup_smb_mount() {
   else
     smb_pass=""
   fi
-  mount_point="$(ask 'Local mount folder on this machine' '/mnt/arr-media')"
+  mount_point="$(ask 'Local mount point for the remote share' '/mnt/arr-remote')"
   mount_point="${mount_point/#\~/$HOME}"
   mount_point="${mount_point%/}"
+  SEED_MINS="$(ask 'Max seeding time in minutes before deleting local copy (0 = right after download)' '60')"
 
   if ! command -v mount.cifs >/dev/null 2>&1; then
     say "Installing cifs-utils for SMB mounting..."
@@ -74,7 +80,8 @@ setup_smb_mount() {
   local auth_opt="guest"
   if [ -n "$smb_user" ]; then
     creds_file="/etc/arr-smb.creds"
-    sudo bash -c "umask 077; printf 'username=%s\npassword=%s\n' '$smb_user' '$smb_pass' > '$creds_file'"
+    printf 'username=%s\npassword=%s\n' "$smb_user" "$smb_pass" | sudo tee "$creds_file" >/dev/null
+    sudo chmod 600 "$creds_file"
     auth_opt="credentials=$creds_file"
   fi
 
@@ -91,22 +98,25 @@ setup_smb_mount() {
     sudo mount "$mount_point" || { echo "Failed to mount $smb_share at $mount_point. Check IP/share/credentials." >&2; exit 1; }
   fi
   echo "Mounted $smb_share -> $mount_point"
-  DATA_DIR="$mount_point"
+  mkdir -p "$mount_point/Movies" "$mount_point/TV"
+  REMOTE_MOUNT="$mount_point"
 }
 
 mkdir -p "$INSTALL_DIR"
 if [ -f "$INSTALL_DIR/.env" ]; then
   DATA_DIR="$(grep '^DATA_DIR=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
+  REMOTE_MOUNT="$(grep '^REMOTE_MOUNT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  SEED_MINS="$(grep '^SEED_MINS=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
 else
-  say "Where should downloads and media go?"
-  echo "Movies, TV and torrents folders will be created inside the path you choose."
-  STORAGE_TYPE="$(ask 'Storage type (local or smb)' 'local')"
-  if [ "${STORAGE_TYPE,,}" = "smb" ]; then
-    setup_smb_mount
-  else
-    DATA_DIR="$(ask 'Base folder' "$DATA_DIR")"
-    DATA_DIR="${DATA_DIR/#\~/$HOME}"
-    DATA_DIR="${DATA_DIR%/}"
+  say "Local storage for downloads"
+  echo "Torrents (and media, unless using SMB offload) will be stored here."
+  DATA_DIR="$(ask 'Local base folder' "$DATA_DIR")"
+  DATA_DIR="${DATA_DIR/#\~/$HOME}"
+  DATA_DIR="${DATA_DIR%/}"
+
+  USE_SMB="$(ask 'Transfer finished downloads to a separate Plex/Jellyfin/NAS SMB share and delete local copies? (y/n)' 'n')"
+  if [ "${USE_SMB,,}" = "y" ] || [ "${USE_SMB,,}" = "yes" ]; then
+    setup_smb_offload
   fi
 fi
 case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting with /" >&2; exit 1;; esac
@@ -114,25 +124,51 @@ case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting wit
 say "Creating folders"
 mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer,seerr}
 mkdir -p "$DATA_DIR"/torrents/{incomplete,radarr,tv-sonarr,sonarr} "$DATA_DIR"/Movies "$DATA_DIR"/TV
+[ -n "$REMOTE_MOUNT" ] && mkdir -p "$REMOTE_MOUNT/Movies" "$REMOTE_MOUNT/TV"
 # Seerr runs as user 1000 inside its container and must own its config folder
 sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
-# --- 3. Compose file -------------------------------------------------------
+# --- 3. Compose file (+ override for IPv4-only Prowlarr/FlareSolverr & SMB) -
 say "Downloading docker-compose.yml"
 curl -fsSL "$REPO_RAW/docker-compose.yml" -o "$INSTALL_DIR/docker-compose.yml"
 
+say "Writing docker-compose.override.yml (IPv4-only for Prowlarr/FlareSolverr${REMOTE_MOUNT:+ + SMB offload})"
+cat > "$INSTALL_DIR/docker-compose.override.yml" <<OVREND
+services:
+  prowlarr:
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+  flaresolverr:
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+OVREND
+
+if [ -n "$REMOTE_MOUNT" ]; then
+  cat >> "$INSTALL_DIR/docker-compose.override.yml" <<OVREND
+  radarr:
+    volumes:
+      - $REMOTE_MOUNT/Movies:/data/Movies
+  sonarr:
+    volumes:
+      - $REMOTE_MOUNT/TV:/data/TV
+OVREND
+fi
+
 # --- 4. .env ---------------------------------------------------------------
-PLEX_HOST=""
-PLEX_PORT="32400"
-PLEX_TOKEN=""
+MEDIA_SERVER=""
+MEDIA_HOST=""
+MEDIA_PORT=""
+MEDIA_TOKEN=""
 
 if [ -f "$INSTALL_DIR/.env" ]; then
   say ".env already exists, keeping it (update mode)"
   UPDATING=1
-  PLEX_HOST="$(grep '^PLEX_HOST=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
-  PLEX_PORT="$(grep '^PLEX_PORT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
-  PLEX_TOKEN="$(grep '^PLEX_TOKEN=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
-  PLEX_PORT="${PLEX_PORT:-32400}"
+  MEDIA_SERVER="$(grep '^MEDIA_SERVER=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  MEDIA_HOST="$(grep '^MEDIA_HOST=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  MEDIA_PORT="$(grep '^MEDIA_PORT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  MEDIA_TOKEN="$(grep '^MEDIA_TOKEN=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
 else
   say "Private Internet Access (PIA) setup"
   echo "Use your PIA *username* (looks like p1234567) and password."
@@ -149,11 +185,19 @@ else
     exit 1
   fi
 
-  say "Plex auto-notify (optional — press Enter to skip)"
-  PLEX_HOST="$(ask 'Plex server IP/hostname (e.g. 192.168.0.50)' '')"
-  if [ -n "$PLEX_HOST" ]; then
-    PLEX_PORT="$(ask 'Plex port' '32400')"
-    PLEX_TOKEN="$(ask_secret 'Plex X-Plex-Token')"
+  say "Media server auto-scan (optional — press Enter to skip)"
+  MEDIA_SERVER="$(ask 'Media server to notify on import (plex, jellyfin, or none)' 'none')"
+  MEDIA_SERVER="${MEDIA_SERVER,,}"
+  if [ "$MEDIA_SERVER" = "plex" ]; then
+    MEDIA_HOST="$(ask 'Plex server IP/hostname (e.g. 192.168.0.50)' '')"
+    MEDIA_PORT="$(ask 'Plex port' '32400')"
+    MEDIA_TOKEN="$(ask_secret 'Plex X-Plex-Token')"
+  elif [ "$MEDIA_SERVER" = "jellyfin" ]; then
+    MEDIA_HOST="$(ask 'Jellyfin server IP/hostname (e.g. 192.168.0.50)' '')"
+    MEDIA_PORT="$(ask 'Jellyfin port' '8096')"
+    MEDIA_TOKEN="$(ask_secret 'Jellyfin API Key')"
+  else
+    MEDIA_SERVER=""
   fi
 
   cat > "$INSTALL_DIR/.env" <<ENVEND
@@ -163,6 +207,8 @@ PGID=$(id -g)
 TZ=$TZ_VAL
 CONFIG_DIR=$CONFIG_DIR
 DATA_DIR=$DATA_DIR
+REMOTE_MOUNT='$REMOTE_MOUNT'
+SEED_MINS='$SEED_MINS'
 
 # ---- PIA VPN (gluetun) ----
 PIA_USER='$PIA_USER'
@@ -171,10 +217,11 @@ PIA_REGION=$PIA_REGION
 PIA_PORT_FORWARDING=$PIA_PF
 LAN_SUBNETS=$LAN_SUBNETS
 
-# ---- Plex (optional) ----
-PLEX_HOST='$PLEX_HOST'
-PLEX_PORT='$PLEX_PORT'
-PLEX_TOKEN='$PLEX_TOKEN'
+# ---- Plex / Jellyfin (optional) ----
+MEDIA_SERVER='$MEDIA_SERVER'
+MEDIA_HOST='$MEDIA_HOST'
+MEDIA_PORT='$MEDIA_PORT'
+MEDIA_TOKEN='$MEDIA_TOKEN'
 ENVEND
   chmod 600 "$INSTALL_DIR/.env"
 fi
@@ -262,21 +309,29 @@ configure_qbittorrent() {
     trackers="$(sed 's/\r$//' "$INSTALL_DIR/trackers.txt" | sed ':a;N;$!ba;s/\n/\\n/g')"
   fi
 
+  # When SMB offload is enabled, stop torrents once seeding limit is reached so Radarr/Sonarr delete the local files
+  local seed_json=""
+  if [ -n "$REMOTE_MOUNT" ]; then
+    local mins="${SEED_MINS:-60}"
+    seed_json=",\"max_ratio_enabled\":true,\"max_ratio\":1,\"max_seeding_time_enabled\":true,\"max_seeding_time\":$mins,\"max_ratio_act\":0"
+  fi
+
   local json code2
-  json="{\"save_path\":\"/data/torrents\",\"temp_path_enabled\":true,\"temp_path\":\"/data/torrents/incomplete\",\"excluded_file_names_enabled\":true,\"excluded_file_names\":\"$QBIT_EXCLUDED_FILES\",\"add_trackers_enabled\":true,\"add_trackers\":\"$trackers\",\"add_trackers_from_url_enabled\":true,\"add_trackers_url\":\"$TRACKER_URL_LIST\",\"current_network_interface\":\"tun0\",\"web_ui_password\":\"$(json_escape "$want")\"}"
+  json="{\"save_path\":\"/data/torrents\",\"temp_path_enabled\":true,\"temp_path\":\"/data/torrents/incomplete\",\"excluded_file_names_enabled\":true,\"excluded_file_names\":\"$QBIT_EXCLUDED_FILES\",\"add_trackers_enabled\":true,\"add_trackers\":\"$trackers\",\"add_trackers_from_url_enabled\":true,\"add_trackers_url\":\"$TRACKER_URL_LIST\",\"current_network_interface\":\"tun0\",\"web_ui_password\":\"$(json_escape "$want")\"$seed_json}"
   code2="$(curl -s -m 30 -o /dev/null -w '%{http_code}' -b "$COOKIE" -H "Referer: $QBIT_URL" \
     --data-urlencode "json=$json" "$QBIT_URL/api/v2/app/setPreferences" || true)"
   rm -f "$COOKIE"
 
-  if [ "$code2" = "200" ]; then
+  if [ "$code2" = "200" ] || [ "$code2" = "204" ]; then
     ( umask 077; printf '%s' "$want" > "$QBIT_PW_FILE" )
     echo "qBittorrent set up: save path /data/torrents, extension blacklist enabled, trackers added, VPN interface tun0, password saved."
+    [ -n "$REMOTE_MOUNT" ] && echo "  offload seeding limit set: stop after ${SEED_MINS:-60} min (or 1.0 ratio) so Radarr/Sonarr auto-delete local copies."
   else
     echo "qBittorrent rejected the settings (HTTP $code2). Set them by hand, see README."
   fi
 }
 
-# --- *arr auto-config (Root Folders, qBittorrent, Plex, Prowlarr links) ----
+# --- *arr auto-config (Root Folders, qBittorrent, Plex/Jellyfin, Prowlarr) -
 arr_api_key() { # $1 = app folder name (radarr, sonarr, prowlarr)
   local cfg="$CONFIG_DIR/$1/config.xml"
   for _ in $(seq 1 30); do
@@ -321,7 +376,7 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
       || echo "  $app: could not add root folder $root_path (HTTP $code)"
   fi
 
-  # 2. qBittorrent download client
+  # 2. qBittorrent download client (removeCompletedDownloads=true deletes local files after seeding)
   if [ -n "$qbit_pw" ]; then
     existing="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/downloadclient" || true)"
     if echo "$existing" | grep -q '"implementation":"QBittorrent"'; then
@@ -339,21 +394,35 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
     fi
   fi
 
-  # 3. Plex Media Server notification (optional)
-  if [ -n "$PLEX_HOST" ] && [ -n "$PLEX_TOKEN" ]; then
+  # 3. Plex or Jellyfin notification (optional)
+  if [ -n "$MEDIA_SERVER" ] && [ -n "$MEDIA_HOST" ] && [ -n "$MEDIA_TOKEN" ]; then
     existing="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/notification" || true)"
-    if echo "$existing" | grep -q '"implementation":"PlexServer"'; then
-      echo "  $app: Plex notification already configured"
-    else
-      local tok_esc plex_payload
-      tok_esc="$(json_escape "$PLEX_TOKEN")"
-      plex_payload="{\"onDownload\":true,\"onUpgrade\":true,\"onRename\":true,\"name\":\"Plex\",\"implementation\":\"PlexServer\",\"configContract\":\"PlexServerSettings\",\"tags\":[],\"fields\":[{\"name\":\"host\",\"value\":\"$PLEX_HOST\"},{\"name\":\"port\",\"value\":$PLEX_PORT},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"authToken\",\"value\":\"$tok_esc\"},{\"name\":\"updateLibrary\",\"value\":true},{\"name\":\"mapFrom\",\"value\":\"\"},{\"name\":\"mapTo\",\"value\":\"\"}]}"
-      code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
-        -H "X-Api-Key: $key" -H "Content-Type: application/json" \
-        -d "$plex_payload" "http://127.0.0.1:$port/api/v3/notification" || true)"
-      [ "$code" = "201" ] || [ "$code" = "200" ] \
-        && echo "  $app: connected Plex Media Server ($PLEX_HOST:$PLEX_PORT)" \
-        || echo "  $app: could not connect Plex (HTTP $code — check Plex IP/token and ensure a Movie/TV library exists in Plex)"
+    local tok_esc notify_payload
+    tok_esc="$(json_escape "$MEDIA_TOKEN")"
+    if [ "$MEDIA_SERVER" = "plex" ]; then
+      if echo "$existing" | grep -q '"implementation":"PlexServer"'; then
+        echo "  $app: Plex notification already configured"
+      else
+        notify_payload="{\"onDownload\":true,\"onUpgrade\":true,\"onRename\":true,\"name\":\"Plex\",\"implementation\":\"PlexServer\",\"configContract\":\"PlexServerSettings\",\"tags\":[],\"fields\":[{\"name\":\"host\",\"value\":\"$MEDIA_HOST\"},{\"name\":\"port\",\"value\":${MEDIA_PORT:-32400}},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"authToken\",\"value\":\"$tok_esc\"},{\"name\":\"updateLibrary\",\"value\":true},{\"name\":\"mapFrom\",\"value\":\"\"},{\"name\":\"mapTo\",\"value\":\"\"}]}"
+        code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+          -H "X-Api-Key: $key" -H "Content-Type: application/json" \
+          -d "$notify_payload" "http://127.0.0.1:$port/api/v3/notification" || true)"
+        [ "$code" = "201" ] || [ "$code" = "200" ] \
+          && echo "  $app: connected Plex ($MEDIA_HOST:${MEDIA_PORT:-32400})" \
+          || echo "  $app: could not connect Plex (HTTP $code — check IP/token and ensure libraries exist)"
+      fi
+    elif [ "$MEDIA_SERVER" = "jellyfin" ]; then
+      if echo "$existing" | grep -q '"implementation":"MediaBrowser"'; then
+        echo "  $app: Jellyfin notification already configured"
+      else
+        notify_payload="{\"onDownload\":true,\"onUpgrade\":true,\"onRename\":true,\"name\":\"Jellyfin\",\"implementation\":\"MediaBrowser\",\"configContract\":\"MediaBrowserSettings\",\"tags\":[],\"fields\":[{\"name\":\"host\",\"value\":\"$MEDIA_HOST\"},{\"name\":\"port\",\"value\":${MEDIA_PORT:-8096}},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"apiKey\",\"value\":\"$tok_esc\"},{\"name\":\"notify\",\"value\":true},{\"name\":\"updateLibrary\",\"value\":true}]}"
+        code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+          -H "X-Api-Key: $key" -H "Content-Type: application/json" \
+          -d "$notify_payload" "http://127.0.0.1:$port/api/v3/notification" || true)"
+        [ "$code" = "201" ] || [ "$code" = "200" ] \
+          && echo "  $app: connected Jellyfin ($MEDIA_HOST:${MEDIA_PORT:-8096})" \
+          || echo "  $app: could not connect Jellyfin (HTTP $code — check IP/API key)"
+      fi
     fi
   fi
 }
@@ -456,7 +525,7 @@ IP="$(hostname -I 2>/dev/null | awk '{print $1}')"; IP="${IP:-localhost}"
 say "Done! Open these in your browser:"
 cat <<DONEEND
   qBittorrent : http://$IP:8080   login: admin / ${QBIT_SHOW:-see README}
-  Seerr       : http://$IP:5055   (movie/show requests for Plex)
+  Seerr       : http://$IP:5055   (movie/show requests for Plex/Jellyfin)
   Prowlarr    : http://$IP:9696
   FlareSolverr: http://$IP:8191   (no UI; used by Prowlarr)
   Radarr      : http://$IP:7878
@@ -466,7 +535,8 @@ cat <<DONEEND
 
 qBittorrent password is saved in: $QBIT_PW_FILE
 Config + .env: $INSTALL_DIR
-Downloads/media: $DATA_DIR
+Local downloads: $DATA_DIR
+${REMOTE_MOUNT:+Remote SMB library: $REMOTE_MOUNT (auto-offload enabled, seeding limit: ${SEED_MINS:-60} min)}
 To change anything: edit $INSTALL_DIR/.env or docker-compose.yml, then:
   cd $INSTALL_DIR && docker compose up -d
 DONEEND
