@@ -4,11 +4,17 @@
 set -uo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-$HOME/arr-stack}"
+CONFIG_DIR="$INSTALL_DIR/config"
 QBIT_URL="http://127.0.0.1:8080"
 PW_FILE="$INSTALL_DIR/.qbit_password"
 
 DOCKER="docker"
 docker info >/dev/null 2>&1 || DOCKER="sudo docker"
+
+REMOTE_MOUNT=""
+if [ -f "$INSTALL_DIR/.env" ]; then
+  REMOTE_MOUNT="$(grep '^REMOTE_MOUNT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+fi
 
 PASS=0; FAIL=0
 ok()   { printf '  \033[1;32mPASS\033[0m  %s\n' "$*"; PASS=$((PASS+1)); }
@@ -38,6 +44,27 @@ elif [ "$VPN_IP" = "$HOME_IP" ]; then
   bad "qBittorrent is using your HOME IP. VPN is NOT protecting it!"
 else
   ok "qBittorrent IP differs from home IP (traffic goes through the VPN)"
+fi
+
+# ---------------------------------------------------------------- IPv4-only (Prowlarr + FlareSolverr)
+head_ "Prowlarr / FlareSolverr IPv4-only"
+for c in prowlarr flaresolverr; do
+  v6="$($DOCKER exec "$c" cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo unknown)"
+  if [ "$v6" = "1" ]; then
+    ok "$c has IPv6 disabled (IPv4-only)"
+  else
+    bad "$c still has IPv6 enabled (disable_ipv6='$v6'; re-run install.sh to apply IPv4-only override)"
+  fi
+done
+
+# ---------------------------------------------------------------- SMB offload (if enabled)
+if [ -n "$REMOTE_MOUNT" ]; then
+  head_ "Remote SMB offload"
+  if mountpoint -q "$REMOTE_MOUNT"; then
+    ok "SMB share is mounted at $REMOTE_MOUNT"
+  else
+    bad "SMB share is NOT mounted at $REMOTE_MOUNT (check: sudo mount -a)"
+  fi
 fi
 
 # ---------------------------------------------------------------- folders
@@ -119,8 +146,18 @@ else
   [ "$(val temp_path_enabled)" = "true" ] && ok "incomplete folder enabled: $(val temp_path)" || bad "incomplete folder not enabled (want /data/torrents/incomplete)"
   iface="$(val current_network_interface)"
   [ "$iface" = "tun0" ] && ok "network interface = tun0" || bad "network interface = '${iface:-any}' (want tun0)"
+  [ "$(val excluded_file_names_enabled)" = "true" ] && ok "file extension blacklist is ON" || bad "file extension blacklist is OFF (re-run install.sh)"
   [ "$(val add_trackers_enabled)" = "true" ] && ok "auto-append trackers is ON" || bad "auto-append trackers is OFF"
   [ "$(val add_trackers_from_url_enabled)" = "true" ] && ok "auto-append trackers from URL is ON" || bad "auto-append trackers from URL is OFF (or your qBittorrent is too old for it)"
+
+  if [ -n "$REMOTE_MOUNT" ]; then
+    act="$(val max_ratio_act)"
+    if [ "$(val max_seeding_time_enabled)" = "true" ] && [ "$act" = "0" ]; then
+      ok "seeding limit pauses torrent after $(val max_seeding_time) min (Radarr/Sonarr can auto-delete)"
+    else
+      bad "seeding limit not set to pause (max_seeding_time_enabled=$(val max_seeding_time_enabled), max_ratio_act=$act; want true / 0)"
+    fi
+  fi
 
   cats="$(curl -s -m 15 -b "$COOKIE" -H "Referer: $QBIT_URL" "$QBIT_URL/api/v2/torrents/categories")"
   if echo "$cats" | grep -q '/downloads'; then
@@ -137,8 +174,43 @@ else
 fi
 rm -f "$COOKIE"
 
+# ---------------------------------------------------------------- Radarr / Sonarr settings
+head_ "Radarr & Sonarr settings"
+check_arr() { # $1=name $2=port $3=expected_root
+  local app="$1" port="$2" root="$3" cfg="$CONFIG_DIR/$1/config.xml" key rf dc
+  if [ ! -r "$cfg" ]; then
+    bad "$app config.xml not readable at $cfg"
+    return
+  fi
+  key="$(sed -n 's/.*<ApiKey>\([^<]*\)<\/ApiKey>.*/\1/p' "$cfg" | head -1)"
+  if [ -z "$key" ]; then
+    bad "$app API key not found in $cfg"
+    return
+  fi
+  rf="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/rootfolder" || true)"
+  if echo "$rf" | grep -q "\"path\":\"$root\""; then
+    ok "$app root folder = $root"
+  else
+    bad "$app missing root folder $root"
+  fi
+  dc="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/downloadclient" || true)"
+  if echo "$dc" | grep -q '"implementation":"QBittorrent"'; then
+    ok "$app has qBittorrent download client"
+    if echo "$dc" | grep -q '"removeCompletedDownloads":true'; then
+      ok "$app Remove Completed downloads is ON"
+    else
+      bad "$app Remove Completed downloads is OFF (Settings -> Download Clients -> qBittorrent)"
+    fi
+  else
+    bad "$app has no qBittorrent download client configured"
+  fi
+}
+
+check_arr "radarr" 7878 "/data/Movies"
+check_arr "sonarr" 8989 "/data/TV"
+
 # ---------------------------------------------------------------- summary
 head_ "Result"
 echo "  $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ] && echo "  All good. In Radarr/Sonarr: Settings -> Download Clients -> qBittorrent -> Test -> Save." \
+[ "$FAIL" -eq 0 ] && echo "  All good. Stack is ready." \
   || echo "  Paste this whole output back to get help with the FAIL lines."
