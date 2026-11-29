@@ -10,6 +10,9 @@ INSTALL_DIR="${INSTALL_DIR:-$HOME/arr-stack}"
 CONFIG_DIR="$INSTALL_DIR/config"
 DATA_DIR="${DATA_DIR:-$HOME/data}"
 
+# File patterns qBittorrent will refuse to download (newline-separated when sent to API)
+QBIT_EXCLUDED_FILES='*.iso\n*.exe\n*.lnk\n*.scr\n*.bat\n*.cmd\n*.com\n*.msi\n*.vbs\n*.ps1\n*.zipx\n*.arj\n*.pif\n*.apk\n*.dmg\n*.url\n*.hta'
+
 say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ask() { # ask "Prompt" "default" (reads from terminal even when piped via curl)
   local reply
@@ -37,16 +40,74 @@ if ! $DOCKER compose version >/dev/null 2>&1; then
   exit 1
 fi
 
-# --- 2. Folders ------------------------------------------------------------
+# --- 2. Storage (Local folder OR SMB/NAS share) ----------------------------
+setup_smb_mount() {
+  say "SMB / NAS Share setup"
+  echo "Example share path: //192.168.0.50/media"
+  local smb_share smb_user smb_pass mount_point creds_file fstab_line
+  smb_share="$(ask 'SMB share path (//IP/share)' '')"
+  smb_share="${smb_share%/}"
+  case "$smb_share" in //*) ;; *) echo "SMB share must start with // (e.g. //192.168.0.50/media)" >&2; exit 1;; esac
+
+  smb_user="$(ask 'SMB username (leave blank for guest)' '')"
+  if [ -n "$smb_user" ]; then
+    smb_pass="$(ask_secret 'SMB password')"
+  else
+    smb_pass=""
+  fi
+  mount_point="$(ask 'Local mount folder on this machine' '/mnt/arr-media')"
+  mount_point="${mount_point/#\~/$HOME}"
+  mount_point="${mount_point%/}"
+
+  if ! command -v mount.cifs >/dev/null 2>&1; then
+    say "Installing cifs-utils for SMB mounting..."
+    if command -v apt-get >/dev/null 2>&1; then
+      sudo apt-get update -qq && sudo apt-get install -y -qq cifs-utils
+    elif command -v dnf >/dev/null 2>&1; then
+      sudo dnf install -y -q cifs-utils
+    else
+      echo "Please install cifs-utils manually and re-run." >&2; exit 1
+    fi
+  fi
+
+  sudo mkdir -p "$mount_point"
+  local auth_opt="guest"
+  if [ -n "$smb_user" ]; then
+    creds_file="/etc/arr-smb.creds"
+    sudo bash -c "umask 077; printf 'username=%s\npassword=%s\n' '$smb_user' '$smb_pass' > '$creds_file'"
+    auth_opt="credentials=$creds_file"
+  fi
+
+  fstab_line="$smb_share $mount_point cifs $auth_opt,uid=$(id -u),gid=$(id -g),file_mode=0775,dir_mode=0775,iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
+  if ! grep -Fq "$mount_point" /etc/fstab; then
+    echo "$fstab_line" | sudo tee -a /etc/fstab >/dev/null
+    echo "Added SMB mount to /etc/fstab"
+  else
+    echo "An entry for $mount_point already exists in /etc/fstab (keeping it)."
+  fi
+
+  sudo systemctl daemon-reload 2>/dev/null || true
+  if ! mountpoint -q "$mount_point"; then
+    sudo mount "$mount_point" || { echo "Failed to mount $smb_share at $mount_point. Check IP/share/credentials." >&2; exit 1; }
+  fi
+  echo "Mounted $smb_share -> $mount_point"
+  DATA_DIR="$mount_point"
+}
+
 mkdir -p "$INSTALL_DIR"
 if [ -f "$INSTALL_DIR/.env" ]; then
   DATA_DIR="$(grep '^DATA_DIR=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
 else
   say "Where should downloads and media go?"
   echo "Movies, TV and torrents folders will be created inside the path you choose."
-  DATA_DIR="$(ask 'Base folder' "$DATA_DIR")"
-  DATA_DIR="${DATA_DIR/#\~/$HOME}"   # allow ~/something
-  DATA_DIR="${DATA_DIR%/}"
+  STORAGE_TYPE="$(ask 'Storage type (local or smb)' 'local')"
+  if [ "${STORAGE_TYPE,,}" = "smb" ]; then
+    setup_smb_mount
+  else
+    DATA_DIR="$(ask 'Base folder' "$DATA_DIR")"
+    DATA_DIR="${DATA_DIR/#\~/$HOME}"
+    DATA_DIR="${DATA_DIR%/}"
+  fi
 fi
 case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting with /" >&2; exit 1;; esac
 
@@ -61,9 +122,17 @@ say "Downloading docker-compose.yml"
 curl -fsSL "$REPO_RAW/docker-compose.yml" -o "$INSTALL_DIR/docker-compose.yml"
 
 # --- 4. .env ---------------------------------------------------------------
+PLEX_HOST=""
+PLEX_PORT="32400"
+PLEX_TOKEN=""
+
 if [ -f "$INSTALL_DIR/.env" ]; then
   say ".env already exists, keeping it (update mode)"
   UPDATING=1
+  PLEX_HOST="$(grep '^PLEX_HOST=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  PLEX_PORT="$(grep '^PLEX_PORT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  PLEX_TOKEN="$(grep '^PLEX_TOKEN=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  PLEX_PORT="${PLEX_PORT:-32400}"
 else
   say "Private Internet Access (PIA) setup"
   echo "Use your PIA *username* (looks like p1234567) and password."
@@ -80,6 +149,13 @@ else
     exit 1
   fi
 
+  say "Plex auto-notify (optional — press Enter to skip)"
+  PLEX_HOST="$(ask 'Plex server IP/hostname (e.g. 192.168.0.50)' '')"
+  if [ -n "$PLEX_HOST" ]; then
+    PLEX_PORT="$(ask 'Plex port' '32400')"
+    PLEX_TOKEN="$(ask_secret 'Plex X-Plex-Token')"
+  fi
+
   cat > "$INSTALL_DIR/.env" <<ENVEND
 # ---- General ----
 PUID=$(id -u)
@@ -94,6 +170,11 @@ PIA_PASSWORD='$PIA_PASSWORD'
 PIA_REGION=$PIA_REGION
 PIA_PORT_FORWARDING=$PIA_PF
 LAN_SUBNETS=$LAN_SUBNETS
+
+# ---- Plex (optional) ----
+PLEX_HOST='$PLEX_HOST'
+PLEX_PORT='$PLEX_PORT'
+PLEX_TOKEN='$PLEX_TOKEN'
 ENVEND
   chmod 600 "$INSTALL_DIR/.env"
 fi
@@ -182,20 +263,20 @@ configure_qbittorrent() {
   fi
 
   local json code2
-  json="{\"save_path\":\"/data/torrents\",\"temp_path_enabled\":true,\"temp_path\":\"/data/torrents/incomplete\",\"add_trackers_enabled\":true,\"add_trackers\":\"$trackers\",\"add_trackers_from_url_enabled\":true,\"add_trackers_url\":\"$TRACKER_URL_LIST\",\"current_network_interface\":\"tun0\",\"web_ui_password\":\"$(json_escape "$want")\"}"
+  json="{\"save_path\":\"/data/torrents\",\"temp_path_enabled\":true,\"temp_path\":\"/data/torrents/incomplete\",\"excluded_file_names_enabled\":true,\"excluded_file_names\":\"$QBIT_EXCLUDED_FILES\",\"add_trackers_enabled\":true,\"add_trackers\":\"$trackers\",\"add_trackers_from_url_enabled\":true,\"add_trackers_url\":\"$TRACKER_URL_LIST\",\"current_network_interface\":\"tun0\",\"web_ui_password\":\"$(json_escape "$want")\"}"
   code2="$(curl -s -m 30 -o /dev/null -w '%{http_code}' -b "$COOKIE" -H "Referer: $QBIT_URL" \
     --data-urlencode "json=$json" "$QBIT_URL/api/v2/app/setPreferences" || true)"
   rm -f "$COOKIE"
 
   if [ "$code2" = "200" ]; then
     ( umask 077; printf '%s' "$want" > "$QBIT_PW_FILE" )
-    echo "qBittorrent set up: save path /data/torrents, trackers added, VPN interface tun0, password saved."
+    echo "qBittorrent set up: save path /data/torrents, extension blacklist enabled, trackers added, VPN interface tun0, password saved."
   else
     echo "qBittorrent rejected the settings (HTTP $code2). Set them by hand, see README."
   fi
 }
 
-# --- *arr auto-config (Root Folders, qBittorrent client, Prowlarr links) ---
+# --- *arr auto-config (Root Folders, qBittorrent, Plex, Prowlarr links) ----
 arr_api_key() { # $1 = app folder name (radarr, sonarr, prowlarr)
   local cfg="$CONFIG_DIR/$1/config.xml"
   for _ in $(seq 1 30); do
@@ -255,6 +336,24 @@ configure_arr_app() { # $1=name $2=port $3=root_path $4=cat_field $5=cat_val $6=
       [ "$code" = "201" ] || [ "$code" = "200" ] \
         && echo "  $app: added qBittorrent download client (category: $cat_val)" \
         || echo "  $app: could not add qBittorrent client (HTTP $code)"
+    fi
+  fi
+
+  # 3. Plex Media Server notification (optional)
+  if [ -n "$PLEX_HOST" ] && [ -n "$PLEX_TOKEN" ]; then
+    existing="$(curl -sf -m 10 -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/notification" || true)"
+    if echo "$existing" | grep -q '"implementation":"PlexServer"'; then
+      echo "  $app: Plex notification already configured"
+    else
+      local tok_esc plex_payload
+      tok_esc="$(json_escape "$PLEX_TOKEN")"
+      plex_payload="{\"onDownload\":true,\"onUpgrade\":true,\"onRename\":true,\"name\":\"Plex\",\"implementation\":\"PlexServer\",\"configContract\":\"PlexServerSettings\",\"tags\":[],\"fields\":[{\"name\":\"host\",\"value\":\"$PLEX_HOST\"},{\"name\":\"port\",\"value\":$PLEX_PORT},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"authToken\",\"value\":\"$tok_esc\"},{\"name\":\"updateLibrary\",\"value\":true},{\"name\":\"mapFrom\",\"value\":\"\"},{\"name\":\"mapTo\",\"value\":\"\"}]}"
+      code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+        -H "X-Api-Key: $key" -H "Content-Type: application/json" \
+        -d "$plex_payload" "http://127.0.0.1:$port/api/v3/notification" || true)"
+      [ "$code" = "201" ] || [ "$code" = "200" ] \
+        && echo "  $app: connected Plex Media Server ($PLEX_HOST:$PLEX_PORT)" \
+        || echo "  $app: could not connect Plex (HTTP $code — check Plex IP/token and ensure a Movie/TV library exists in Plex)"
     fi
   fi
 }
