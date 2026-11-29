@@ -37,18 +37,37 @@ The script installs Docker if needed, asks for your timezone + PIA login/region,
 
 ## Folder layout
 
+The installer asks where to put everything (default `~/data`). Inside that base folder it creates:
+
 ```
-~/data/torrents/{movies,tv}   <- qBittorrent downloads
-~/data/media/{movies,tv}      <- Radarr/Sonarr libraries (Plex/Jellyfin points here)
-~/arr-stack/config/...        <- each app's settings
+<base>/torrents    <- qBittorrent downloads
+<base>/Movies      <- Radarr library (Plex points here)
+<base>/TV          <- Sonarr library (Plex points here)
+~/arr-stack/config/...   <- each app's settings
 ```
+
+Example: choose `/mnt/media` and you get `/mnt/media/Movies` and `/mnt/media/TV`.
+Inside the containers the same folders show up as `/data/torrents`, `/data/Movies` and `/data/TV`, so always use those `/data/...` paths inside the apps.
+Keep all three under ONE base folder (one drive). That lets Radarr/Sonarr use hardlinks, so finished downloads are instantly "moved" without copying and you can keep seeding.
 
 ## After install (inside each app)
 
-1. **qBittorrent**: get the temp password with `docker logs qbittorrent`, log in, set a new one.
+1. **qBittorrent**: the username is `admin` and the password is a random temporary one. Get it with:
+   ```bash
+   docker logs qbittorrent 2>&1 | grep -i password
+   ```
+   Open `http://SERVER_IP:8080`, log in with `admin` and that password, then go to Tools -> Options -> WebUI -> Authentication and **set your own password right away**. Otherwise it generates a new temporary password every restart (including whenever the VPN drops and the watchdog restarts it).
+   (If the command prints nothing, qBittorrent hasn't started yet. It stays off until the VPN is healthy. Check `docker ps` for `gluetun` showing `healthy`.)
+   **Better peers/speeds (recommended):** Tools -> Options -> BitTorrent, then scroll down and tick both:
+   - **Automatically append these trackers to new downloads**: open [`trackers.txt`](trackers.txt), copy everything, and paste it into the box (one tracker per line).
+   - **Automatically append trackers from URL to new downloads**: paste this URL:
+     ```
+     https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_all.txt
+     ```
+   Click Apply/Save. This only affects new downloads.
    Set default save path to `/data/torrents`. Extra safety layer: Tools -> Options -> Advanced -> Network Interface -> `tun0`.
    (If you turned on PIA port forwarding, check `docker logs gluetun` for the forwarded port and set it under Options -> Connection.)
-2. **Radarr / Sonarr**: Settings -> Media Management -> add root folders `/data/media/movies` and `/data/media/tv`.
+2. **Radarr / Sonarr**: Settings -> Media Management -> add root folders `/data/Movies` (Radarr) and `/data/TV` (Sonarr).
    Settings -> Download Clients -> add qBittorrent with host `gluetun` and port `8080`.
 3. **Prowlarr**: Settings -> Indexers -> add a FlareSolverr proxy (type FlareSolverr, host `http://flaresolverr:8191`) and give it a tag, e.g. `flaresolverr`. Add that same tag to any indexer that hits Cloudflare. Then add your indexers, then Settings -> Apps -> connect Radarr and Sonarr
    (use `http://radarr:7878` and `http://sonarr:8989` with their API keys).
