@@ -1,6 +1,6 @@
 # arr-stack (PIA + killswitch)
 
-One-command installer for: **gluetun (PIA VPN), qBittorrent, Prowlarr, Radarr, Sonarr, Tautulli, Portainer** (Docker).
+One-command installer for: **gluetun (PIA VPN), qBittorrent, FlareSolverr, Prowlarr, Radarr, Sonarr, Tautulli, Portainer** (Docker).
 
 ## VPN killswitch (how it works)
 
@@ -28,6 +28,7 @@ The script installs Docker if needed, asks for your timezone + PIA login/region,
 |-------------|--------------------------|
 | qBittorrent | http://SERVER_IP:8080    |
 | Prowlarr    | http://SERVER_IP:9696    |
+| FlareSolverr | http://SERVER_IP:8191   |
 | Radarr      | http://SERVER_IP:7878    |
 | Sonarr      | http://SERVER_IP:8989    |
 | Tautulli    | http://SERVER_IP:8181    |
@@ -48,7 +49,7 @@ The script installs Docker if needed, asks for your timezone + PIA login/region,
    (If you turned on PIA port forwarding, check `docker logs gluetun` for the forwarded port and set it under Options -> Connection.)
 2. **Radarr / Sonarr**: Settings -> Media Management -> add root folders `/data/media/movies` and `/data/media/tv`.
    Settings -> Download Clients -> add qBittorrent with host `gluetun` and port `8080`.
-3. **Prowlarr**: add your indexers, then Settings -> Apps -> connect Radarr and Sonarr
+3. **Prowlarr**: Settings -> Indexers -> add a FlareSolverr proxy (type FlareSolverr, host `http://flaresolverr:8191`) and give it a tag, e.g. `flaresolverr`. Add that same tag to any indexer that hits Cloudflare. Then add your indexers, then Settings -> Apps -> connect Radarr and Sonarr
    (use `http://radarr:7878` and `http://sonarr:8989` with their API keys).
 4. **Tautulli**: point it at your Plex server (Tautulli only monitors Plex; it doesn't include Plex itself).
 
