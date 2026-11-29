@@ -5,6 +5,7 @@ set -euo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/tiegamesout/arr/main"
 
+UPDATING=0
 INSTALL_DIR="${INSTALL_DIR:-$HOME/arr-stack}"
 CONFIG_DIR="$INSTALL_DIR/config"
 DATA_DIR="${DATA_DIR:-$HOME/data}"
@@ -51,7 +52,7 @@ case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting wit
 
 say "Creating folders"
 mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer,seerr}
-mkdir -p "$DATA_DIR"/torrents "$DATA_DIR"/Movies "$DATA_DIR"/TV
+mkdir -p "$DATA_DIR"/torrents/incomplete "$DATA_DIR"/Movies "$DATA_DIR"/TV
 # Seerr runs as user 1000 inside its container and must own its config folder
 sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
@@ -61,7 +62,8 @@ curl -fsSL "$REPO_RAW/docker-compose.yml" -o "$INSTALL_DIR/docker-compose.yml"
 
 # --- 4. .env ---------------------------------------------------------------
 if [ -f "$INSTALL_DIR/.env" ]; then
-  say ".env already exists, keeping it"
+  say ".env already exists, keeping it (update mode)"
+  UPDATING=1
 else
   say "Private Internet Access (PIA) setup"
   echo "Use your PIA *username* (looks like p1234567) and password."
@@ -96,9 +98,80 @@ ENVEND
   chmod 600 "$INSTALL_DIR/.env"
 fi
 
+# --- qBittorrent auto-config (runs on install AND on every re-run/update) ---
+QBIT_URL="http://127.0.0.1:8080"
+QBIT_PW_FILE="$INSTALL_DIR/.qbit_password"
+TRACKER_URL_LIST="https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_all.txt"
+
+json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+qbit_login() { # $1 = password
+  local out
+  out="$(curl -s -m 10 -c "$COOKIE" -H "Referer: $QBIT_URL" \
+    --data-urlencode "username=admin" --data-urlencode "password=$1" \
+    "$QBIT_URL/api/v2/auth/login" || true)"
+  [ "$out" = "Ok." ]
+}
+
+configure_qbittorrent() {
+  say "Configuring qBittorrent automatically"
+  local up=0 code
+  for _ in $(seq 1 45); do
+    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$QBIT_URL/" || true)"
+    case "$code" in 200|401|403) up=1; break;; esac
+    sleep 4
+  done
+  if [ "$up" != 1 ]; then
+    echo "qBittorrent isn't up yet (VPN may still be connecting)."
+    echo "Re-run the installer in a few minutes to finish this step."
+    return 0
+  fi
+
+  COOKIE="$(mktemp)"
+  local want="" temp="" cur="" ok=0
+  [ -f "$QBIT_PW_FILE" ] && want="$(cat "$QBIT_PW_FILE")"
+  [ -z "$want" ] && want="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-14)"
+  temp="$($DOCKER logs qbittorrent 2>&1 | grep -i 'temporary password' | tail -1 | sed 's/.*: //' | tr -d '\r' || true)"
+
+  if qbit_login "$want"; then ok=1
+  elif [ -n "$temp" ] && qbit_login "$temp"; then ok=1
+  else
+    echo "Couldn't log in automatically (you probably set your own qBittorrent password)."
+    cur="$(ask_secret 'Enter your current qBittorrent password (or press Enter to skip)')"
+    if [ -n "$cur" ] && qbit_login "$cur"; then ok=1; want="$cur"; fi
+  fi
+
+  if [ "$ok" != 1 ]; then
+    echo "Skipped auto-config. Do it by hand in qBittorrent (Tools -> Options):"
+    echo "  Downloads -> Default Save Path = /data/torrents"
+    echo "  BitTorrent -> append trackers (see README)"
+    echo "  Advanced -> Network Interface = tun0"
+    rm -f "$COOKIE"; return 0
+  fi
+
+  local trackers=""
+  if curl -fsSL "$REPO_RAW/trackers.txt" -o "$INSTALL_DIR/trackers.txt"; then
+    trackers="$(sed 's/\r$//' "$INSTALL_DIR/trackers.txt" | sed ':a;N;$!ba;s/\n/\\n/g')"
+  fi
+
+  local json code2
+  json="{\"save_path\":\"/data/torrents\",\"temp_path_enabled\":true,\"temp_path\":\"/data/torrents/incomplete\",\"add_trackers_enabled\":true,\"add_trackers\":\"$trackers\",\"add_trackers_from_url_enabled\":true,\"add_trackers_url\":\"$TRACKER_URL_LIST\",\"current_network_interface\":\"tun0\",\"web_ui_password\":\"$(json_escape "$want")\"}"
+  code2="$(curl -s -m 30 -o /dev/null -w '%{http_code}' -b "$COOKIE" -H "Referer: $QBIT_URL" \
+    --data-urlencode "json=$json" "$QBIT_URL/api/v2/app/setPreferences" || true)"
+  rm -f "$COOKIE"
+
+  if [ "$code2" = "200" ]; then
+    ( umask 077; printf '%s' "$want" > "$QBIT_PW_FILE" )
+    echo "qBittorrent set up: save path /data/torrents, trackers added, VPN interface tun0, password saved."
+  else
+    echo "qBittorrent rejected the settings (HTTP $code2). Set them by hand, see README."
+  fi
+}
+
 # --- 5. Start --------------------------------------------------------------
 say "Starting containers (first pull can take a few minutes)"
 cd "$INSTALL_DIR"
+if [ "$UPDATING" = 1 ]; then say "Updating container images"; $DOCKER compose pull; fi
 $DOCKER compose up -d
 
 say "Waiting for VPN to connect..."
@@ -112,10 +185,14 @@ if [ "$STATUS" != "healthy" ]; then
   echo "Check: docker logs gluetun   (wrong PIA login or region is the usual cause)"
 fi
 
+if [ "$STATUS" = "healthy" ]; then configure_qbittorrent; else echo "Skipping qBittorrent auto-config because the VPN isn't up. Fix the VPN, then re-run this installer."; fi
+
+QBIT_SHOW="$(cat "$QBIT_PW_FILE" 2>/dev/null || true)"
+
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"; IP="${IP:-localhost}"
 say "Done! Open these in your browser:"
 cat <<DONEEND
-  qBittorrent : http://$IP:8080   (temp password: docker logs qbittorrent)
+  qBittorrent : http://$IP:8080   login: admin / ${QBIT_SHOW:-see README}
   Seerr       : http://$IP:5055   (movie/show requests for Plex)
   Prowlarr    : http://$IP:9696
   FlareSolverr: http://$IP:8191   (no UI; used by Prowlarr)
@@ -124,6 +201,7 @@ cat <<DONEEND
   Tautulli    : http://$IP:8181
   Portainer   : https://$IP:9443
 
+qBittorrent password is saved in: $QBIT_PW_FILE
 Config + .env: $INSTALL_DIR
 Downloads/media: $DATA_DIR
 To change anything: edit $INSTALL_DIR/.env or docker-compose.yml, then:
