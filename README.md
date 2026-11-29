@@ -52,23 +52,13 @@ Keep all three under ONE base folder (one drive). That lets Radarr/Sonarr use ha
 
 ## After install (inside each app)
 
-1. **qBittorrent**: the username is `admin` and the password is a random temporary one. Get it with:
-   ```bash
-   docker logs qbittorrent 2>&1 | grep -i password
-   ```
-   Open `http://SERVER_IP:8080`, log in with `admin` and that password, then go to Tools -> Options -> WebUI -> Authentication and **set your own password right away**. Otherwise it generates a new temporary password every restart (including whenever the VPN drops and the watchdog restarts it).
-   (If the command prints nothing, qBittorrent hasn't started yet. It stays off until the VPN is healthy. Check `docker ps` for `gluetun` showing `healthy`.)
-   **Better peers/speeds (recommended):** Tools -> Options -> BitTorrent, then scroll down and tick both:
-   - **Automatically append these trackers to new downloads**: open [`trackers.txt`](trackers.txt), copy everything, and paste it into the box (one tracker per line).
-   - **Automatically append trackers from URL to new downloads**: paste this URL:
-     ```
-     https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_all.txt
-     ```
-   Click Apply/Save. This only affects new downloads.
-   Set default save path to `/data/torrents`. Extra safety layer: Tools -> Options -> Advanced -> Network Interface -> `tun0`.
-   (If you turned on PIA port forwarding, check `docker logs gluetun` for the forwarded port and set it under Options -> Connection.)
+1. **qBittorrent** is set up **automatically** by the installer: save path `/data/torrents`, incomplete folder, the tracker list + tracker URL, the VPN interface `tun0`, and a random password.
+   - Login: user `admin`, password is shown at the end of the install and saved in `~/arr-stack/.qbit_password` (`cat ~/arr-stack/.qbit_password`).
+   - Change the password any time in qBittorrent (Tools -> Options -> WebUI), then just re-run the installer; it will ask for your current one if it can't log in.
+   - If qBittorrent wasn't up yet when the installer finished (VPN still connecting), re-run the installer once the VPN is healthy.
+   - Manual fallback (only if auto-config was skipped): Tools -> Options -> Downloads -> Default Save Path `/data/torrents`; BitTorrent -> tick both "append trackers" boxes (paste [`trackers.txt`](trackers.txt) and `https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_all.txt`); Advanced -> Network Interface `tun0`.
 2. **Radarr / Sonarr**: Settings -> Media Management -> add root folders `/data/Movies` (Radarr) and `/data/TV` (Sonarr).
-   Settings -> Download Clients -> add qBittorrent with host `gluetun` and port `8080`.
+   Settings -> Download Clients -> add qBittorrent with host `gluetun`, port `8080`, username `admin` and the password from `~/arr-stack/.qbit_password`.
 3. **Prowlarr**: Settings -> Indexers -> add a FlareSolverr proxy (type FlareSolverr, host `http://flaresolverr:8191`) and give it a tag, e.g. `flaresolverr`. Add that same tag to any indexer that hits Cloudflare. Then add your indexers, then Settings -> Apps -> connect Radarr and Sonarr
    (use `http://radarr:7878` and `http://sonarr:8989` with their API keys).
 4. **Seerr** (Overseerr's successor; Overseerr and Jellyseerr merged into it): open it, choose **Plex**, sign in, then add Radarr (`radarr`, port `7878`) and Sonarr (`sonarr`, port `8989`) with their API keys and root folders.
@@ -82,7 +72,7 @@ Edit `~/arr-stack/.env` (VPN, paths, timezone) or `docker-compose.yml`, then:
 cd ~/arr-stack && docker compose up -d
 ```
 
-Update everything: `docker compose pull && docker compose up -d`
+**Update everything (images + settings):** just re-run the install command. It keeps your `.env`, pulls the newest images, restarts what changed, and re-applies the qBittorrent settings.
 
 ## Check the VPN and killswitch
 
