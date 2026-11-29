@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# One-shot installer for the *arr stack (PIA VPN killswitch edition):
+# gluetun, qBittorrent, vpn-watchdog, Prowlarr, Radarr, Sonarr, Tautulli, Portainer
+set -euo pipefail
+
+REPO_RAW="https://raw.githubusercontent.com/tiegamesout/arr/main"
+
+INSTALL_DIR="${INSTALL_DIR:-$HOME/arr-stack}"
+CONFIG_DIR="$INSTALL_DIR/config"
+DATA_DIR="${DATA_DIR:-$HOME/data}"
+
+say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+ask() { # ask "Prompt" "default" (reads from terminal even when piped via curl)
+  local reply
+  read -r -p "$1 [${2:-}]: " reply </dev/tty || true
+  echo "${reply:-$2}"
+}
+ask_secret() {
+  local reply
+  read -r -s -p "$1: " reply </dev/tty || true
+  echo >&2
+  echo "$reply"
+}
+
+# --- 1. Docker -------------------------------------------------------------
+if ! command -v docker >/dev/null 2>&1; then
+  say "Docker not found. Installing..."
+  curl -fsSL https://get.docker.com | sh
+  sudo usermod -aG docker "$USER" || true
+fi
+
+DOCKER="docker"
+if ! docker info >/dev/null 2>&1; then DOCKER="sudo docker"; fi
+if ! $DOCKER compose version >/dev/null 2>&1; then
+  echo "Docker Compose plugin missing. Install 'docker-compose-plugin' and re-run." >&2
+  exit 1
+fi
+
+# --- 2. Folders ------------------------------------------------------------
+say "Creating folders"
+mkdir -p "$INSTALL_DIR"
+mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer}
+mkdir -p "$DATA_DIR"/torrents/{movies,tv} "$DATA_DIR"/media/{movies,tv}
+
+# --- 3. Compose file -------------------------------------------------------
+say "Downloading docker-compose.yml"
+curl -fsSL "$REPO_RAW/docker-compose.yml" -o "$INSTALL_DIR/docker-compose.yml"
+
+# --- 4. .env ---------------------------------------------------------------
+if [ -f "$INSTALL_DIR/.env" ]; then
+  say ".env already exists, keeping it"
+else
+  say "Private Internet Access (PIA) setup"
+  echo "Use your PIA *username* (looks like p1234567) and password."
+  TZ_GUESS="$(cat /etc/timezone 2>/dev/null || echo America/Los_Angeles)"
+  TZ_VAL="$(ask 'Timezone' "$TZ_GUESS")"
+  PIA_USER="$(ask 'PIA username' '')"
+  PIA_PASSWORD="$(ask_secret 'PIA password')"
+  PIA_REGION="$(ask 'PIA region (e.g. US East, US California, CA Toronto, Netherlands)' 'US East')"
+  PIA_PF="$(ask 'Enable PIA port forwarding? (on/off)' 'off')"
+  LAN_SUBNETS="$(ask 'Your LAN subnet(s), comma separated' '192.168.0.0/16,172.16.0.0/12')"
+
+  if [ -z "$PIA_USER" ] || [ -z "$PIA_PASSWORD" ]; then
+    echo "PIA username/password are required (gluetun can't connect without them)." >&2
+    exit 1
+  fi
+
+  cat > "$INSTALL_DIR/.env" <<ENVEND
+# ---- General ----
+PUID=$(id -u)
+PGID=$(id -g)
+TZ=$TZ_VAL
+CONFIG_DIR=$CONFIG_DIR
+DATA_DIR=$DATA_DIR
+
+# ---- PIA VPN (gluetun) ----
+PIA_USER='$PIA_USER'
+PIA_PASSWORD='$PIA_PASSWORD'
+PIA_REGION=$PIA_REGION
+PIA_PORT_FORWARDING=$PIA_PF
+LAN_SUBNETS=$LAN_SUBNETS
+ENVEND
+  chmod 600 "$INSTALL_DIR/.env"
+fi
+
+# --- 5. Start --------------------------------------------------------------
+say "Starting containers (first pull can take a few minutes)"
+cd "$INSTALL_DIR"
+$DOCKER compose up -d
+
+say "Waiting for VPN to connect..."
+for i in $(seq 1 30); do
+  STATUS="$($DOCKER inspect -f '{{.State.Health.Status}}' gluetun 2>/dev/null || echo unknown)"
+  [ "$STATUS" = "healthy" ] && break
+  sleep 4
+done
+if [ "$STATUS" != "healthy" ]; then
+  echo "VPN is not healthy yet (status: $STATUS). qBittorrent stays OFF until it is."
+  echo "Check: docker logs gluetun   (wrong PIA login or region is the usual cause)"
+fi
+
+IP="$(hostname -I 2>/dev/null | awk '{print $1}')"; IP="${IP:-localhost}"
+say "Done! Open these in your browser:"
+cat <<DONEEND
+  qBittorrent : http://$IP:8080   (temp password: docker logs qbittorrent)
+  Prowlarr    : http://$IP:9696
+  Radarr      : http://$IP:7878
+  Sonarr      : http://$IP:8989
+  Tautulli    : http://$IP:8181
+  Portainer   : https://$IP:9443
+
+Config + .env: $INSTALL_DIR
+Downloads/media: $DATA_DIR
+To change anything: edit $INSTALL_DIR/.env or docker-compose.yml, then:
+  cd $INSTALL_DIR && docker compose up -d
+DONEEND
