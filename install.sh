@@ -271,7 +271,7 @@ say "Downloading docker-compose.yml"
 curl -fsSL -m 20 "$REPO_RAW/docker-compose.yml" -o "$INSTALL_DIR/docker-compose.yml"
 
 say "Writing docker-compose.override.yml (IPv4-only for Prowlarr/FlareSolverr${REMOTE_MOUNT:+ + SMB offload})"
-cat > "$INSTALL_DIR/docker-compose.override.yml" <<OVREND
+cat <<'OVREND' > "$INSTALL_DIR/docker-compose.override.yml"
 services:
   prowlarr:
     sysctls:
@@ -284,7 +284,7 @@ services:
 OVREND
 
 if [ -n "$REMOTE_MOUNT" ]; then
-  cat >> "$INSTALL_DIR/docker-compose.override.yml" <<OVREND
+  cat <<OVREND >> "$INSTALL_DIR/docker-compose.override.yml"
   radarr:
     volumes:
       - $REMOTE_MOUNT/Movies:/data/Movies
@@ -293,6 +293,9 @@ if [ -n "$REMOTE_MOUNT" ]; then
       - $REMOTE_MOUNT/TV:/data/TV
 OVREND
 fi
+
+say "Validating Docker Compose configuration"
+$DOCKER compose --project-directory "$INSTALL_DIR" -f "$INSTALL_DIR/docker-compose.yml" -f "$INSTALL_DIR/docker-compose.override.yml" config -q
 
 # --- qBittorrent auto-config (runs on install AND on every re-run/update) ---
 QBIT_URL="http://127.0.0.1:8080"
@@ -591,6 +594,9 @@ say "Starting containers (first pull can take a few minutes)"
 cd "$INSTALL_DIR"
 if [ "$UPDATING" = 1 ]; then say "Updating container images"; $DOCKER compose pull; fi
 $DOCKER compose up -d
+if [ -n "$REMOTE_MOUNT" ]; then
+  $DOCKER compose up -d --force-recreate radarr sonarr
+fi
 
 say "Waiting for VPN to connect..."
 for i in $(seq 1 30); do
