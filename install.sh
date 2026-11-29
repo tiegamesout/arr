@@ -37,10 +37,21 @@ if ! $DOCKER compose version >/dev/null 2>&1; then
 fi
 
 # --- 2. Folders ------------------------------------------------------------
-say "Creating folders"
 mkdir -p "$INSTALL_DIR"
+if [ -f "$INSTALL_DIR/.env" ]; then
+  DATA_DIR="$(grep '^DATA_DIR=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
+else
+  say "Where should downloads and media go?"
+  echo "Movies, TV and torrents folders will be created inside the path you choose."
+  DATA_DIR="$(ask 'Base folder' "$DATA_DIR")"
+  DATA_DIR="${DATA_DIR/#\~/$HOME}"   # allow ~/something
+  DATA_DIR="${DATA_DIR%/}"
+fi
+case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting with /" >&2; exit 1;; esac
+
+say "Creating folders"
 mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer,seerr}
-mkdir -p "$DATA_DIR"/torrents/{movies,tv} "$DATA_DIR"/media/{movies,tv}
+mkdir -p "$DATA_DIR"/torrents "$DATA_DIR"/Movies "$DATA_DIR"/TV
 # Seerr runs as user 1000 inside its container and must own its config folder
 sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
