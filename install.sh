@@ -85,7 +85,7 @@ setup_smb_offload() {
     auth_opt="credentials=$creds_file"
   fi
 
-  fstab_line="$smb_share $mount_point cifs$auth_opt,uid=$(id -u),gid=$(id -g),file_mode=0775,dir_mode=0775,iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
+  fstab_line="$smb_share $mount_point cifs $auth_opt,uid=$(id -u),gid=$(id -g),file_mode=0775,dir_mode=0775,iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
   if ! grep -Fq "$mount_point" /etc/fstab; then
     echo "$fstab_line" | sudo tee -a /etc/fstab >/dev/null
     echo "Added SMB mount to /etc/fstab"
@@ -95,9 +95,9 @@ setup_smb_offload() {
 
   sudo systemctl daemon-reload 2>/dev/null || true
   if ! mountpoint -q "$mount_point"; then
-    sudo mount "$mount_point" || { echo "Failed to mount $smb_share at$mount_point. Check IP/share/credentials." >&2; exit 1; }
+    sudo mount "$mount_point" || { echo "Failed to mount $smb_share at $mount_point. Check IP/share/credentials." >&2; exit 1; }
   fi
-  echo "Mounted $smb_share ->$mount_point"
+  echo "Mounted $smb_share -> $mount_point"
   mkdir -p "$mount_point/Movies" "$mount_point/TV"
   REMOTE_MOUNT="$mount_point"
 }
@@ -115,7 +115,7 @@ else
   DATA_DIR="${DATA_DIR%/}"
 
   USE_SMB="$(ask 'Transfer finished downloads to a separate Plex/Jellyfin/NAS SMB share and delete local copies? (y/n)' 'n')"
-  if [ "${USE_SMB,,}" = "y" ] \vert{}\vert{} [ "${USE_SMB,,}" = "yes" ]; then
+  if [ "${USE_SMB,,}" = "y" ] || [ "${USE_SMB,,}" = "yes" ]; then
     setup_smb_offload
   fi
 fi
@@ -128,11 +128,11 @@ if [ -n "$REMOTE_MOUNT" ]; then
   mkdir -p "$REMOTE_MOUNT/Movies" "$REMOTE_MOUNT/TV"
 fi
 # Seerr runs as user 1000 inside its container and must own its config folder
-sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null \vert{}\vert{} chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
+sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
 # --- 3. Compose file (+ override for IPv4-only Prowlarr/FlareSolverr & SMB) -
 say "Downloading docker-compose.yml"
-curl -fsSL "$REPO_RAW/docker-compose.yml" -o "$INSTALL_DIR/docker-compose.yml"
+curl -fsSL -m 20 "$REPO_RAW/docker-compose.yml" -o "$INSTALL_DIR/docker-compose.yml"
 
 say "Writing docker-compose.override.yml (IPv4-only for Prowlarr/FlareSolverr${REMOTE_MOUNT:+ + SMB offload})"
 cat > "$INSTALL_DIR/docker-compose.override.yml" <<OVREND
@@ -182,7 +182,7 @@ else
   PIA_PF="$(ask 'Enable PIA port forwarding? (on/off)' 'off')"
   LAN_SUBNETS="$(ask 'Your LAN subnet(s), comma separated' '192.168.0.0/16,172.16.0.0/12')"
 
-  if [ -z "$PIA_USER" ] \vert{}\vert{} [ -z "$PIA_PASSWORD" ]; then
+  if [ -z "$PIA_USER" ] || [ -z "$PIA_PASSWORD" ]; then
     echo "PIA username/password are required (gluetun can't connect without them)." >&2
     exit 1
   fi
@@ -239,13 +239,13 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 qbit_login() { # $1 = password
   local raw
-  raw="$(curl -s -m 10 -w$'\n%{http_code}' -c "$COOKIE" -H "Referer: $QBIT_URL" \
+  raw="$(curl -s -m 10 -w $'\n%{http_code}' -c "$COOKIE" -H "Referer: $QBIT_URL" \
     --data-urlencode "username=admin" --data-urlencode "password=$1" \
     "$QBIT_URL/api/v2/auth/login" || true)"
   LAST_CODE="${raw##*$'\n'}"
-  LAST_LOGIN="${raw\%$'\n'*}"
+  LAST_LOGIN="${raw%$'\n'*}"
   # qBittorrent 5.2+ returns HTTP 204 (empty body) on success; <5.2 returns HTTP 200 with "Ok."
-  [ "$LAST_CODE" = "204" ] \vert{}\vert{} [ "$LAST_LOGIN" = "Ok." ]
+  [ "$LAST_CODE" = "204" ] || [ "$LAST_LOGIN" = "Ok." ]
 }
 
 is_qbit_banned() {
@@ -257,9 +257,10 @@ is_qbit_banned() {
 
 configure_qbittorrent() {
   say "Configuring qBittorrent automatically"
+  echo "  checking qBittorrent WebUI..."
   local up=0 code
   for _ in $(seq 1 45); do
-    code="$(curl -s -o /dev/null -m 5 -w '\%{http_code}' "$QBIT_URL/" || true)"
+    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$QBIT_URL/" || true)"
     case "$code" in 200|401|403) up=1; break;; esac
     sleep 4
   done
@@ -277,21 +278,24 @@ configure_qbittorrent() {
   if [ -z "$want" ]; then
     want="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-14)"
   fi
-  temp="$($DOCKER logs qbittorrent 2>&1 | grep -i 'temporary password' | tail -1 | sed 's/.*: //' | tr -d '\r' || true)"
 
+  echo "  logging into qBittorrent..."
   if qbit_login "$want"; then
     ok=1
-  elif ! is_qbit_banned && [ -n "$temp" ] && qbit_login "$temp"; then
-    ok=1
   elif ! is_qbit_banned; then
-    echo "Couldn't log in automatically (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP${LAST_CODE:-none})."
-    cur="$(ask_secret 'Enter your current qBittorrent password (or press Enter to skip)')"
-    if [ -n "$cur" ]; then
-      if qbit_login "$cur"; then
-        ok=1
-        want="$cur"
-      else
-        echo "Login with entered password failed (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP${LAST_CODE:-none})."
+    temp="$($DOCKER logs --tail 200 qbittorrent 2>&1 | grep -i 'temporary password' | tail -1 | sed 's/.*: //' | tr -d '\r' || true)"
+    if [ -n "$temp" ] && qbit_login "$temp"; then
+      ok=1
+    elif ! is_qbit_banned; then
+      echo "Couldn't log in automatically (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP ${LAST_CODE:-none})."
+      cur="$(ask_secret 'Enter your current qBittorrent password (or press Enter to skip)')"
+      if [ -n "$cur" ]; then
+        if qbit_login "$cur"; then
+          ok=1
+          want="$cur"
+        else
+          echo "Login with entered password failed (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP ${LAST_CODE:-none})."
+        fi
       fi
     fi
   fi
@@ -310,9 +314,12 @@ configure_qbittorrent() {
     rm -f "$COOKIE"; return 0
   fi
 
+  echo "  fetching tracker list..."
   local trackers=""
-  if curl -fsSL "$REPO_RAW/trackers.txt" -o "$INSTALL_DIR/trackers.txt"; then
-    trackers="$(sed 's/\r$//' "$INSTALL_DIR/trackers.txt" \vert{} sed ':a;N;$!ba;s/\n/\\n/g')"
+  if curl -fsSL -m 15 "$REPO_RAW/trackers.txt" -o "$INSTALL_DIR/trackers.txt"; then
+    trackers="$(sed 's/\r$//' "$INSTALL_DIR/trackers.txt" | sed ':a;N;$!ba;s/\n/\\n/g')"
+  else
+    echo "  warning: could not fetch trackers.txt (continuing without static tracker list)"
   fi
 
   # When SMB offload is enabled, stop torrents once seeding limit is reached so Radarr/Sonarr delete the local files
@@ -322,13 +329,14 @@ configure_qbittorrent() {
     seed_json=",\"max_ratio_enabled\":true,\"max_ratio\":1,\"max_seeding_time_enabled\":true,\"max_seeding_time\":$mins,\"max_ratio_act\":0"
   fi
 
+  echo "  applying qBittorrent preferences..."
   local json code2
   json="{\"save_path\":\"/data/torrents\",\"temp_path_enabled\":true,\"temp_path\":\"/data/torrents/incomplete\",\"excluded_file_names_enabled\":true,\"excluded_file_names\":\"$QBIT_EXCLUDED_FILES\",\"add_trackers_enabled\":true,\"add_trackers\":\"$trackers\",\"add_trackers_from_url_enabled\":true,\"add_trackers_url\":\"$TRACKER_URL_LIST\",\"current_network_interface\":\"tun0\",\"web_ui_password\":\"$(json_escape "$want")\"$seed_json}"
-  code2="$(curl -s -m 30 -o /dev/null -w '%{http_code}' -b "$COOKIE" -H "Referer: $QBIT_URL" \
+  code2="$(curl -s -m 20 -o /dev/null -w '%{http_code}' -b "$COOKIE" -H "Referer: $QBIT_URL" \
     --data-urlencode "json=$json" "$QBIT_URL/api/v2/app/setPreferences" || true)"
   rm -f "$COOKIE"
 
-  if [ "$code2" = "200" ] \vert{}\vert{} [ "$code2" = "204" ]; then
+  if [ "$code2" = "200" ] || [ "$code2" = "204" ]; then
     ( umask 077; printf '%s' "$want" > "$QBIT_PW_FILE" )
     echo "qBittorrent set up: save path /data/torrents, extension blacklist enabled, trackers added, VPN interface tun0, password saved."
     if [ -n "$REMOTE_MOUNT" ]; then
