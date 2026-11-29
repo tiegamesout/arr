@@ -124,7 +124,9 @@ case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting wit
 say "Creating folders"
 mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer,seerr}
 mkdir -p "$DATA_DIR"/torrents/{incomplete,radarr,tv-sonarr,sonarr} "$DATA_DIR"/Movies "$DATA_DIR"/TV
-[ -n "$REMOTE_MOUNT" ] && mkdir -p "$REMOTE_MOUNT/Movies" "$REMOTE_MOUNT/TV"
+if [ -n "$REMOTE_MOUNT" ]; then
+  mkdir -p "$REMOTE_MOUNT/Movies" "$REMOTE_MOUNT/TV"
+fi
 # Seerr runs as user 1000 inside its container and must own its config folder
 sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
@@ -269,8 +271,12 @@ configure_qbittorrent() {
 
   COOKIE="$(mktemp)"
   local want="" temp="" cur="" ok=0
-  [ -f "$QBIT_PW_FILE" ] && want="$(tr -d '\r\n' < "$QBIT_PW_FILE")"
-  [ -z "$want" ] && want="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-14)"
+  if [ -f "$QBIT_PW_FILE" ]; then
+    want="$(tr -d '\r\n' < "$QBIT_PW_FILE")"
+  fi
+  if [ -z "$want" ]; then
+    want="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-14)"
+  fi
   temp="$($DOCKER logs qbittorrent 2>&1 | grep -i 'temporary password' | tail -1 | sed 's/.*: //' | tr -d '\r' || true)"
 
   if qbit_login "$want"; then
@@ -325,7 +331,9 @@ configure_qbittorrent() {
   if [ "$code2" = "200" ] || [ "$code2" = "204" ]; then
     ( umask 077; printf '%s' "$want" > "$QBIT_PW_FILE" )
     echo "qBittorrent set up: save path /data/torrents, extension blacklist enabled, trackers added, VPN interface tun0, password saved."
-    [ -n "$REMOTE_MOUNT" ] && echo "  offload seeding limit set: stop after ${SEED_MINS:-60} min (or 1.0 ratio) so Radarr/Sonarr auto-delete local copies."
+    if [ -n "$REMOTE_MOUNT" ]; then
+      echo "  offload seeding limit set: stop after ${SEED_MINS:-60} min (or 1.0 ratio) so Radarr/Sonarr auto-delete local copies."
+    fi
   else
     echo "qBittorrent rejected the settings (HTTP $code2). Set them by hand, see README."
   fi
@@ -444,10 +452,14 @@ configure_prowlarr() {
       -d '{"label":"flaresolverr"}' "http://127.0.0.1:9696/api/v1/tag" || true
     tag_id="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" \
       | grep -o '{"label":"flaresolverr","id":[0-9]*}' | grep -o '[0-9]*' | head -1 || true)"
-    [ -z "$tag_id" ] && tag_id="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" \
-      | grep -o '{"id":[0-9]*,"label":"flaresolverr"}' | grep -o '[0-9]*' | head -1 || true)"
+    if [ -z "$tag_id" ]; then
+      tag_id="$(curl -sf -m 10 -H "X-Api-Key: $pkey" "http://127.0.0.1:9696/api/v1/tag" \
+        | grep -o '{"id":[0-9]*,"label":"flaresolverr"}' | grep -o '[0-9]*' | head -1 || true)"
+    fi
     local tags_json="[]"
-    [ -n "$tag_id" ] && tags_json="[$tag_id]"
+    if [ -n "$tag_id" ]; then
+      tags_json="[$tag_id]"
+    fi
     code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
       -H "X-Api-Key: $pkey" -H "Content-Type: application/json" \
       -d "{\"name\":\"FlareSolverr\",\"implementation\":\"FlareSolverr\",\"configContract\":\"FlareSolverrSettings\",\"tags\":$tags_json,\"fields\":[{\"name\":\"host\",\"value\":\"http://flaresolverr:8191/\"},{\"name\":\"requestTimeout\",\"value\":60}]}" \
@@ -493,7 +505,9 @@ configure_prowlarr() {
 configure_arr_stack() {
   say "Configuring Radarr, Sonarr, and Prowlarr automatically"
   local qbit_pw=""
-  [ -f "$QBIT_PW_FILE" ] && qbit_pw="$(tr -d '\r\n' < "$QBIT_PW_FILE")"
+  if [ -f "$QBIT_PW_FILE" ]; then
+    qbit_pw="$(tr -d '\r\n' < "$QBIT_PW_FILE")"
+  fi
   configure_arr_app "radarr" 7878 "/data/Movies" "movieCategory" "radarr" "recentMoviePriority" "olderMoviePriority" "$qbit_pw"
   configure_arr_app "sonarr" 8989 "/data/TV" "tvCategory" "tv-sonarr" "recentTvPriority" "olderTvPriority" "$qbit_pw"
   configure_prowlarr
