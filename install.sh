@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # One-shot installer for the *arr stack (PIA VPN killswitch edition):
 # gluetun, qBittorrent, vpn-watchdog, FlareSolverr, Seerr, Prowlarr, Radarr, Sonarr, Tautulli, Portainer
+# Optional flags: --setup-smb  --setup-media
 set -euo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/tiegamesout/arr/main"
+
+FORCE_SMB=0
+FORCE_MEDIA=0
+for arg in "$@"; do
+  case "$arg" in
+    --setup-smb)   FORCE_SMB=1 ;;
+    --setup-media) FORCE_MEDIA=1 ;;
+  esac
+done
 
 UPDATING=0
 INSTALL_DIR="${INSTALL_DIR:-$HOME/arr-stack}"
@@ -24,6 +34,17 @@ ask_secret() {
   read -r -s -p "$1: " reply </dev/tty || true
   echo >&2
   echo "$reply"
+}
+
+set_env_var() { # $1=KEY $2=VALUE
+  local key="$1" val="$2" env_file="$INSTALL_DIR/.env" tmp
+  tmp="$(mktemp)"
+  if [ -f "$env_file" ]; then
+    grep -v "^${key}=" "$env_file" > "$tmp" || true
+  fi
+  printf "%s='%s'\n" "$key" "$val" >> "$tmp"
+  mv "$tmp" "$env_file"
+  chmod 600 "$env_file"
 }
 
 # --- 1. Docker -------------------------------------------------------------
@@ -60,10 +81,10 @@ setup_smb_offload() {
   else
     smb_pass=""
   fi
-  mount_point="$(ask 'Local mount point for the remote share' '/mnt/arr-remote')"
+  mount_point="$(ask 'Local mount point for the remote share' "${REMOTE_MOUNT:-/mnt/arr-remote}")"
   mount_point="${mount_point/#\~/$HOME}"
   mount_point="${mount_point%/}"
-  SEED_MINS="$(ask 'Max seeding time in minutes before deleting local copy (0 = right after download)' '60')"
+  SEED_MINS="$(ask 'Max seeding time in minutes before deleting local copy (0 = right after download)' "${SEED_MINS:-60}")"
 
   if ! command -v mount.cifs >/dev/null 2>&1; then
     say "Installing cifs-utils for SMB mounting..."
@@ -86,27 +107,96 @@ setup_smb_offload() {
   fi
 
   fstab_line="$smb_share $mount_point cifs $auth_opt,uid=$(id -u),gid=$(id -g),file_mode=0775,dir_mode=0775,iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
-  if ! grep -Fq "$mount_point" /etc/fstab; then
+  if grep -Fq " $mount_point " /etc/fstab; then
+    echo "Replacing existing /etc/fstab entry for $mount_point"
+    local tmp_fstab
+    tmp_fstab="$(mktemp)"
+    grep -Fv " $mount_point " /etc/fstab > "$tmp_fstab" || true
+    echo "$fstab_line" >> "$tmp_fstab"
+    sudo cp "$tmp_fstab" /etc/fstab
+    rm -f "$tmp_fstab"
+  else
     echo "$fstab_line" | sudo tee -a /etc/fstab >/dev/null
     echo "Added SMB mount to /etc/fstab"
-  else
-    echo "An entry for $mount_point already exists in /etc/fstab (keeping it)."
   fi
 
   sudo systemctl daemon-reload 2>/dev/null || true
-  if ! mountpoint -q "$mount_point"; then
-    sudo mount "$mount_point" || { echo "Failed to mount $smb_share at $mount_point. Check IP/share/credentials." >&2; exit 1; }
+  if mountpoint -q "$mount_point"; then
+    sudo umount "$mount_point" 2>/dev/null || true
   fi
+  sudo mount "$mount_point" || { echo "Failed to mount $smb_share at $mount_point. Check IP/share/credentials." >&2; exit 1; }
   echo "Mounted $smb_share -> $mount_point"
   mkdir -p "$mount_point/Movies" "$mount_point/TV"
   REMOTE_MOUNT="$mount_point"
 }
 
+MEDIA_SERVER=""
+MEDIA_HOST=""
+MEDIA_PORT=""
+MEDIA_TOKEN=""
+
+setup_media_server() {
+  say "Media server auto-scan (optional — press Enter to skip)"
+  MEDIA_SERVER="$(ask 'Media server to notify on import (plex, jellyfin, or none)' "${MEDIA_SERVER:-none}")"
+  MEDIA_SERVER="${MEDIA_SERVER,,}"
+  if [ "$MEDIA_SERVER" = "plex" ]; then
+    MEDIA_HOST="$(ask 'Plex server IP/hostname (e.g. 192.168.0.50)' "$MEDIA_HOST")"
+    MEDIA_PORT="$(ask 'Plex port' "${MEDIA_PORT:-32400}")"
+    MEDIA_TOKEN="$(ask_secret 'Plex X-Plex-Token')"
+  elif [ "$MEDIA_SERVER" = "jellyfin" ]; then
+    MEDIA_HOST="$(ask 'Jellyfin server IP/hostname (e.g. 192.168.0.50)' "$MEDIA_HOST")"
+    MEDIA_PORT="$(ask 'Jellyfin port' "${MEDIA_PORT:-8096}")"
+    MEDIA_TOKEN="$(ask_secret 'Jellyfin API Key')"
+  else
+    MEDIA_SERVER=""
+    MEDIA_HOST=""
+    MEDIA_PORT=""
+    MEDIA_TOKEN=""
+  fi
+}
+
 mkdir -p "$INSTALL_DIR"
 if [ -f "$INSTALL_DIR/.env" ]; then
-  DATA_DIR="$(grep '^DATA_DIR=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
+  UPDATING=1
+  DATA_DIR="$(grep '^DATA_DIR=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'")"
   REMOTE_MOUNT="$(grep '^REMOTE_MOUNT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
   SEED_MINS="$(grep '^SEED_MINS=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  MEDIA_SERVER="$(grep '^MEDIA_SERVER=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  MEDIA_HOST="$(grep '^MEDIA_HOST=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  MEDIA_PORT="$(grep '^MEDIA_PORT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+  MEDIA_TOKEN="$(grep '^MEDIA_TOKEN=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
+
+  say ".env already exists, keeping existing settings (update mode)"
+
+  if [ "$FORCE_SMB" = 1 ]; then
+    setup_smb_offload
+    set_env_var "REMOTE_MOUNT" "$REMOTE_MOUNT"
+    set_env_var "SEED_MINS" "$SEED_MINS"
+  elif [ -z "$REMOTE_MOUNT" ]; then
+    USE_SMB="$(ask 'SMB offload to a separate Plex/Jellyfin/NAS share is not set up. Set it up now? (y/n)' 'n')"
+    if [ "${USE_SMB,,}" = "y" ] || [ "${USE_SMB,,}" = "yes" ]; then
+      setup_smb_offload
+      set_env_var "REMOTE_MOUNT" "$REMOTE_MOUNT"
+      set_env_var "SEED_MINS" "$SEED_MINS"
+    fi
+  fi
+
+  if [ "$FORCE_MEDIA" = 1 ]; then
+    setup_media_server
+    set_env_var "MEDIA_SERVER" "$MEDIA_SERVER"
+    set_env_var "MEDIA_HOST" "$MEDIA_HOST"
+    set_env_var "MEDIA_PORT" "$MEDIA_PORT"
+    set_env_var "MEDIA_TOKEN" "$MEDIA_TOKEN"
+  elif [ -z "$MEDIA_SERVER" ]; then
+    USE_MEDIA="$(ask 'Plex/Jellyfin auto-scan notifications are not set up. Set them up now? (y/n)' 'n')"
+    if [ "${USE_MEDIA,,}" = "y" ] || [ "${USE_MEDIA,,}" = "yes" ]; then
+      setup_media_server
+      set_env_var "MEDIA_SERVER" "$MEDIA_SERVER"
+      set_env_var "MEDIA_HOST" "$MEDIA_HOST"
+      set_env_var "MEDIA_PORT" "$MEDIA_PORT"
+      set_env_var "MEDIA_TOKEN" "$MEDIA_TOKEN"
+    fi
+  fi
 else
   say "Local storage for downloads"
   echo "Torrents (and media, unless using SMB offload) will be stored here."
@@ -118,13 +208,59 @@ else
   if [ "${USE_SMB,,}" = "y" ] || [ "${USE_SMB,,}" = "yes" ]; then
     setup_smb_offload
   fi
+
+  say "Private Internet Access (PIA) setup"
+  echo "Use your PIA *username* (looks like p1234567) and password."
+  TZ_GUESS="$(cat /etc/timezone 2>/dev/null || echo America/Los_Angeles)"
+  TZ_VAL="$(ask 'Timezone' "$TZ_GUESS")"
+  PIA_USER="$(ask 'PIA username' '')"
+  PIA_PASSWORD="$(ask_secret 'PIA password')"
+  PIA_REGION="$(ask 'PIA region (e.g. US East, US California, CA Toronto, Netherlands)' 'US East')"
+  PIA_PF="$(ask 'Enable PIA port forwarding? (on/off)' 'off')"
+  LAN_SUBNETS="$(ask 'Your LAN subnet(s), comma separated' '192.168.0.0/16,172.16.0.0/12')"
+
+  if [ -z "$PIA_USER" ] || [ -z "$PIA_PASSWORD" ]; then
+    echo "PIA username/password are required (gluetun can't connect without them)." >&2
+    exit 1
+  fi
+
+  setup_media_server
+
+  cat > "$INSTALL_DIR/.env" <<ENVEND
+# ---- General ----
+PUID=$(id -u)
+PGID=$(id -g)
+TZ=$TZ_VAL
+CONFIG_DIR=$CONFIG_DIR
+DATA_DIR=$DATA_DIR
+REMOTE_MOUNT='$REMOTE_MOUNT'
+SEED_MINS='$SEED_MINS'
+
+# ---- PIA VPN (gluetun) ----
+PIA_USER='$PIA_USER'
+PIA_PASSWORD='$PIA_PASSWORD'
+PIA_REGION=$PIA_REGION
+PIA_PORT_FORWARDING=$PIA_PF
+LAN_SUBNETS=$LAN_SUBNETS
+
+# ---- Plex / Jellyfin (optional) ----
+MEDIA_SERVER='$MEDIA_SERVER'
+MEDIA_HOST='$MEDIA_HOST'
+MEDIA_PORT='$MEDIA_PORT'
+MEDIA_TOKEN='$MEDIA_TOKEN'
+ENVEND
+  chmod 600 "$INSTALL_DIR/.env"
 fi
+
 case "$DATA_DIR" in /*) ;; *) echo "Base folder must be a full path starting with /" >&2; exit 1;; esac
 
 say "Creating folders"
 mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer,seerr}
 mkdir -p "$DATA_DIR"/torrents/{incomplete,radarr,tv-sonarr,sonarr} "$DATA_DIR"/Movies "$DATA_DIR"/TV
 if [ -n "$REMOTE_MOUNT" ]; then
+  if ! mountpoint -q "$REMOTE_MOUNT"; then
+    sudo mount "$REMOTE_MOUNT" || { echo "Warning: $REMOTE_MOUNT is not mounted. Check /etc/fstab." >&2; exit 1; }
+  fi
   mkdir -p "$REMOTE_MOUNT/Movies" "$REMOTE_MOUNT/TV"
 fi
 # Seerr runs as user 1000 inside its container and must own its config folder
@@ -156,76 +292,6 @@ if [ -n "$REMOTE_MOUNT" ]; then
     volumes:
       - $REMOTE_MOUNT/TV:/data/TV
 OVREND
-fi
-
-# --- 4. .env ---------------------------------------------------------------
-MEDIA_SERVER=""
-MEDIA_HOST=""
-MEDIA_PORT=""
-MEDIA_TOKEN=""
-
-if [ -f "$INSTALL_DIR/.env" ]; then
-  say ".env already exists, keeping it (update mode)"
-  UPDATING=1
-  MEDIA_SERVER="$(grep '^MEDIA_SERVER=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
-  MEDIA_HOST="$(grep '^MEDIA_HOST=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
-  MEDIA_PORT="$(grep '^MEDIA_PORT=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
-  MEDIA_TOKEN="$(grep '^MEDIA_TOKEN=' "$INSTALL_DIR/.env" | cut -d= -f2- | tr -d "'" || true)"
-else
-  say "Private Internet Access (PIA) setup"
-  echo "Use your PIA *username* (looks like p1234567) and password."
-  TZ_GUESS="$(cat /etc/timezone 2>/dev/null || echo America/Los_Angeles)"
-  TZ_VAL="$(ask 'Timezone' "$TZ_GUESS")"
-  PIA_USER="$(ask 'PIA username' '')"
-  PIA_PASSWORD="$(ask_secret 'PIA password')"
-  PIA_REGION="$(ask 'PIA region (e.g. US East, US California, CA Toronto, Netherlands)' 'US East')"
-  PIA_PF="$(ask 'Enable PIA port forwarding? (on/off)' 'off')"
-  LAN_SUBNETS="$(ask 'Your LAN subnet(s), comma separated' '192.168.0.0/16,172.16.0.0/12')"
-
-  if [ -z "$PIA_USER" ] || [ -z "$PIA_PASSWORD" ]; then
-    echo "PIA username/password are required (gluetun can't connect without them)." >&2
-    exit 1
-  fi
-
-  say "Media server auto-scan (optional — press Enter to skip)"
-  MEDIA_SERVER="$(ask 'Media server to notify on import (plex, jellyfin, or none)' 'none')"
-  MEDIA_SERVER="${MEDIA_SERVER,,}"
-  if [ "$MEDIA_SERVER" = "plex" ]; then
-    MEDIA_HOST="$(ask 'Plex server IP/hostname (e.g. 192.168.0.50)' '')"
-    MEDIA_PORT="$(ask 'Plex port' '32400')"
-    MEDIA_TOKEN="$(ask_secret 'Plex X-Plex-Token')"
-  elif [ "$MEDIA_SERVER" = "jellyfin" ]; then
-    MEDIA_HOST="$(ask 'Jellyfin server IP/hostname (e.g. 192.168.0.50)' '')"
-    MEDIA_PORT="$(ask 'Jellyfin port' '8096')"
-    MEDIA_TOKEN="$(ask_secret 'Jellyfin API Key')"
-  else
-    MEDIA_SERVER=""
-  fi
-
-  cat > "$INSTALL_DIR/.env" <<ENVEND
-# ---- General ----
-PUID=$(id -u)
-PGID=$(id -g)
-TZ=$TZ_VAL
-CONFIG_DIR=$CONFIG_DIR
-DATA_DIR=$DATA_DIR
-REMOTE_MOUNT='$REMOTE_MOUNT'
-SEED_MINS='$SEED_MINS'
-
-# ---- PIA VPN (gluetun) ----
-PIA_USER='$PIA_USER'
-PIA_PASSWORD='$PIA_PASSWORD'
-PIA_REGION=$PIA_REGION
-PIA_PORT_FORWARDING=$PIA_PF
-LAN_SUBNETS=$LAN_SUBNETS
-
-# ---- Plex / Jellyfin (optional) ----
-MEDIA_SERVER='$MEDIA_SERVER'
-MEDIA_HOST='$MEDIA_HOST'
-MEDIA_PORT='$MEDIA_PORT'
-MEDIA_TOKEN='$MEDIA_TOKEN'
-ENVEND
-  chmod 600 "$INSTALL_DIR/.env"
 fi
 
 # --- qBittorrent auto-config (runs on install AND on every re-run/update) ---
@@ -560,4 +626,5 @@ Local downloads: $DATA_DIR
 ${REMOTE_MOUNT:+Remote SMB library: $REMOTE_MOUNT (auto-offload enabled, seeding limit: ${SEED_MINS:-60} min)}
 To change anything: edit $INSTALL_DIR/.env or docker-compose.yml, then:
   cd $INSTALL_DIR && docker compose up -d
+To reconfigure SMB or Plex/Jellyfin later, re-run with --setup-smb or --setup-media.
 DONEEND
