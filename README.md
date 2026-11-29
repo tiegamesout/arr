@@ -1,4 +1,4 @@
-# arr-stack
+# arr-stack (PIA + killswitch)
 
 One-command installer for: **gluetun (PIA VPN), qBittorrent, Prowlarr, Radarr, Sonarr, Tautulli, Portainer** (Docker).
 
@@ -17,7 +17,7 @@ You need an active PIA subscription. Your PIA username looks like `p1234567` (no
 On a Linux box (Ubuntu/Debian/Raspberry Pi OS, etc.):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/arr-stack/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/tiegamesout/arr/main/install.sh)
 ```
 
 The script installs Docker if needed, asks for your timezone + PIA login/region, then starts everything.
