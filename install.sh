@@ -102,15 +102,27 @@ fi
 QBIT_URL="http://127.0.0.1:8080"
 QBIT_PW_FILE="$INSTALL_DIR/.qbit_password"
 TRACKER_URL_LIST="https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_all.txt"
+LAST_LOGIN=""
+LAST_CODE=""
 
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 qbit_login() { # $1 = password
-  local out
-  out="$(curl -s -m 10 -c "$COOKIE" -H "Referer: $QBIT_URL" \
+  local raw
+  raw="$(curl -s -m 10 -w $'\n%{http_code}' -c "$COOKIE" -H "Referer: $QBIT_URL" \
     --data-urlencode "username=admin" --data-urlencode "password=$1" \
     "$QBIT_URL/api/v2/auth/login" || true)"
-  [ "$out" = "Ok." ]
+  LAST_CODE="${raw##*$'\n'}"
+  LAST_LOGIN="${raw%$'\n'*}"
+  # qBittorrent 5.2+ returns HTTP 204 (empty body) on success; <5.2 returns HTTP 200 with "Ok."
+  [ "$LAST_CODE" = "204" ] || [ "$LAST_LOGIN" = "Ok." ]
+}
+
+is_qbit_banned() {
+  case "${LAST_LOGIN,,}" in
+    *banned*) return 0 ;;
+  esac
+  [ "$LAST_CODE" = "403" ]
 }
 
 configure_qbittorrent() {
@@ -129,23 +141,38 @@ configure_qbittorrent() {
 
   COOKIE="$(mktemp)"
   local want="" temp="" cur="" ok=0
-  [ -f "$QBIT_PW_FILE" ] && want="$(cat "$QBIT_PW_FILE")"
+  [ -f "$QBIT_PW_FILE" ] && want="$(tr -d '\r\n' < "$QBIT_PW_FILE")"
   [ -z "$want" ] && want="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-14)"
   temp="$($DOCKER logs qbittorrent 2>&1 | grep -i 'temporary password' | tail -1 | sed 's/.*: //' | tr -d '\r' || true)"
 
-  if qbit_login "$want"; then ok=1
-  elif [ -n "$temp" ] && qbit_login "$temp"; then ok=1
-  else
-    echo "Couldn't log in automatically (you probably set your own qBittorrent password)."
+  if qbit_login "$want"; then
+    ok=1
+  elif ! is_qbit_banned && [ -n "$temp" ] && qbit_login "$temp"; then
+    ok=1
+  elif ! is_qbit_banned; then
+    echo "Couldn't log in automatically (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP ${LAST_CODE:-none})."
     cur="$(ask_secret 'Enter your current qBittorrent password (or press Enter to skip)')"
-    if [ -n "$cur" ] && qbit_login "$cur"; then ok=1; want="$cur"; fi
+    if [ -n "$cur" ]; then
+      if qbit_login "$cur"; then
+        ok=1
+        want="$cur"
+      else
+        echo "Login with entered password failed (qBittorrent returned: '${LAST_LOGIN:-empty}', HTTP ${LAST_CODE:-none})."
+      fi
+    fi
   fi
 
   if [ "$ok" != 1 ]; then
-    echo "Skipped auto-config. Do it by hand in qBittorrent (Tools -> Options):"
-    echo "  Downloads -> Default Save Path = /data/torrents"
-    echo "  BitTorrent -> append trackers (see README)"
-    echo "  Advanced -> Network Interface = tun0"
+    if is_qbit_banned; then
+      echo "qBittorrent temporarily banned this IP after too many failed logins (${LAST_LOGIN:-HTTP 403})."
+      echo "Restart qBittorrent to clear the ban, then re-run this installer:"
+      echo "  $DOCKER restart qbittorrent && sleep 20"
+    else
+      echo "Skipped auto-config. Do it by hand in qBittorrent (Tools -> Options):"
+      echo "  Downloads -> Default Save Path = /data/torrents"
+      echo "  BitTorrent -> append trackers (see README)"
+      echo "  Advanced -> Network Interface = tun0"
+    fi
     rm -f "$COOKIE"; return 0
   fi
 
