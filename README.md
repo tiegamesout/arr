@@ -1,85 +1,51 @@
-# arr-stack (PIA + killswitch)
+<div align="center">
 
-One-command installer for: **gluetun (PIA VPN), qBittorrent, FlareSolverr, Seerr (Plex requests), Prowlarr, Radarr, Sonarr, Tautulli, Portainer** (Docker).
+# `arr-stack` — Complete Automated Media Stack with PIA VPN & Multi-Layer Killswitch
 
-## VPN killswitch (how it works)
+**A single-command, production-ready Docker deployment that automates movie and TV discovery, indexer management, Cloudflare bypass, VPN-isolated torrenting, network SMB offloading, and Plex request/analytics tracking.**
 
-- qBittorrent has **no network of its own**. It runs inside gluetun's network, so it can only ever talk through the PIA tunnel.
-- gluetun's firewall blocks everything if the tunnel drops (built-in killswitch).
-- qBittorrent **won't start until gluetun is healthy** (`depends_on: service_healthy`).
-- A small `vpn-watchdog` container checks every 5 seconds: VPN unhealthy -> it **stops qBittorrent**. VPN healthy again -> it **starts it back up** (and restarts it if gluetun itself restarted).
-- Because of the watchdog, you can't manually keep qBittorrent stopped while the VPN is up. To stop it for good, run `docker stop vpn-watchdog qbittorrent`.
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![PIA VPN](https://img.shields.io/badge/VPN-PIA_%2B_Gluetun-4BB749?style=for-the-badge&logo=wireguard&logoColor=white)](https://github.com/qdm12/gluetun)
+[![Linux](https://img.shields.io/badge/OS-Ubuntu%20%7C%20Debian%20%7C%20Pi%20OS-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#1-quick-start-installation)
 
-You need an active PIA subscription. Your PIA username looks like `p1234567` (not your email).
+</div>
 
-## Install
+---
 
-On a Linux box (Ubuntu/Debian/Raspberry Pi OS, etc.):
+## Table of Contents
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/tiegamesout/arr/main/install.sh)
-```
+1. [How the Stack Works End-to-End](#1-how-the-stack-works-end-to-end)
+2. [Included Services & Ports](#2-included-services--ports)
+3. [Quick Start Installation](#3-quick-start-installation)
+4. [VPN & 4-Layer Killswitch Architecture](#4-vpn--4-layer-killswitch-architecture)
+5. [Storage Layout, Hardlinks & Remote Plex/SMB Offload](#5-storage-layout-hardlinks--remote-plexsmb-offload)
+6. [Step-by-Step Post-Install Configuration](#6-step-by-step-post-install-configuration)
+7. [Plex Subtitles & Playback Setup](#7-plex-subtitles--playback-setup)
+8. [Verification, Troubleshooting & Daily Maintenance](#8-verification-troubleshooting--daily-maintenance)
 
-The script installs Docker if needed, asks for your timezone + PIA login/region, then starts everything.
+---
 
-## Ports
+## 1. How the Stack Works End-to-End
 
-| App         | URL                      |
-|-------------|--------------------------|
-| qBittorrent | http://SERVER_IP:8080    |
-| Seerr       | http://SERVER_IP:5055    |
-| Prowlarr    | http://SERVER_IP:9696    |
-| FlareSolverr | http://SERVER_IP:8191   |
-| Radarr      | http://SERVER_IP:7878    |
-| Sonarr      | http://SERVER_IP:8989    |
-| Tautulli    | http://SERVER_IP:8181    |
-| Portainer   | https://SERVER_IP:9443   |
+Every component in `arr-stack` automates one link in the media pipeline so you only interact with a clean request interface (or add a title in Radarr/Sonarr) while downloads, VPN routing, file organization, and Plex library updates run hands-free:
 
-## Folder layout
-
-The installer asks where to put everything (default `~/data`). Inside that base folder it creates:
-
-```
-<base>/torrents    <- qBittorrent downloads
-<base>/Movies      <- Radarr library (Plex points here)
-<base>/TV          <- Sonarr library (Plex points here)
-~/arr-stack/config/...   <- each app's settings
-```
-
-Example: choose `/mnt/media` and you get `/mnt/media/Movies` and `/mnt/media/TV`.
-Inside the containers the same folders show up as `/data/torrents`, `/data/Movies` and `/data/TV`, so always use those `/data/...` paths inside the apps.
-Keep all three under ONE base folder (one drive). That lets Radarr/Sonarr use hardlinks, so finished downloads are instantly "moved" without copying and you can keep seeding.
-
-## After install (inside each app)
-
-1. **qBittorrent** is set up **automatically** by the installer: save path `/data/torrents`, incomplete folder, the tracker list + tracker URL, the VPN interface `tun0`, and a random password.
-   - Login: user `admin`, password is shown at the end of the install and saved in `~/arr-stack/.qbit_password` (`cat ~/arr-stack/.qbit_password`).
-   - Change the password any time in qBittorrent (Tools -> Options -> WebUI), then just re-run the installer; it will ask for your current one if it can't log in.
-   - If qBittorrent wasn't up yet when the installer finished (VPN still connecting), re-run the installer once the VPN is healthy.
-   - Manual fallback (only if auto-config was skipped): Tools -> Options -> Downloads -> Default Save Path `/data/torrents`; BitTorrent -> tick both "append trackers" boxes (paste [`trackers.txt`](trackers.txt) and `https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_all.txt`); Advanced -> Network Interface `tun0`.
-2. **Radarr / Sonarr**: Settings -> Media Management -> add root folders `/data/Movies` (Radarr) and `/data/TV` (Sonarr).
-   Settings -> Download Clients -> add qBittorrent with host `gluetun`, port `8080`, username `admin` and the password from `~/arr-stack/.qbit_password`.
-3. **Prowlarr**: Settings -> Indexers -> add a FlareSolverr proxy (type FlareSolverr, host `http://flaresolverr:8191`) and give it a tag, e.g. `flaresolverr`. Add that same tag to any indexer that hits Cloudflare. Then add your indexers, then Settings -> Apps -> connect Radarr and Sonarr
-   (use `http://radarr:7878` and `http://sonarr:8989` with their API keys).
-4. **Seerr** (Overseerr's successor; Overseerr and Jellyseerr merged into it): open it, choose **Plex**, sign in, then add Radarr (`radarr`, port `7878`) and Sonarr (`sonarr`, port `8989`) with their API keys and root folders.
-5. **Tautulli**: point it at your Plex server (Tautulli only monitors Plex; it doesn't include Plex itself).
-
-## Changing things
-
-Edit `~/arr-stack/.env` (VPN, paths, timezone) or `docker-compose.yml`, then:
-
-```bash
-cd ~/arr-stack && docker compose up -d
-```
-
-**Update everything (images + settings):** just re-run the install command. It keeps your `.env`, pulls the newest images, restarts what changed, and re-applies the qBittorrent settings.
-
-## Check the VPN and killswitch
-
-```bash
-docker exec qbittorrent curl -s ifconfig.me   # should show a PIA IP, not your home IP
-docker logs -f vpn-watchdog                    # shows stop/start events
-docker stop gluetun                            # test: qbittorrent should stop within ~5s
-```
-
-Wrong region name or login? `docker logs gluetun` will say. Region names: https://github.com/qdm12/gluetun-wiki/blob/main/setup/providers/private-internet-access.md
+```text
+User Request (Seerr)
+   │
+   ├──► Movie Request ──► Radarr (:7878) ──┐
+   └──► TV Request    ──► Sonarr (:8989) ──┼──► Prowlarr (:9696) ◄──► FlareSolverr (:8191)
+                                           │         │ (finds best torrent release)
+                                           ▼         ▼
+                                   qBittorrent (:8080)
+                                 [Routed inside Gluetun PIA VPN]
+                                           │
+                                           ▼ (downloads to /data/torrents/<category>)
+                           Radarr / Sonarr Auto-Import
+                          ┌────────────────┴────────────────┐
+                          ▼                                 ▼
+              Same Drive (Hardlink)             Remote Plex / SMB Share
+           Instant move, 0x extra space      Copies to /mnt/arr-remote -> Plex
+                          │                                 │
+                          └────────────────┬────────────────┘
+                                           ▼
+                         Plex Media Server + Tautulli (:8181)
