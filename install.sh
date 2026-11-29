@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot installer for the *arr stack (PIA VPN killswitch edition):
-# gluetun, qBittorrent, vpn-watchdog, FlareSolverr, Prowlarr, Radarr, Sonarr, Tautulli, Portainer
+# gluetun, qBittorrent, vpn-watchdog, FlareSolverr, Seerr, Prowlarr, Radarr, Sonarr, Tautulli, Portainer
 set -euo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/tiegamesout/arr/main"
@@ -39,8 +39,10 @@ fi
 # --- 2. Folders ------------------------------------------------------------
 say "Creating folders"
 mkdir -p "$INSTALL_DIR"
-mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer}
+mkdir -p "$CONFIG_DIR"/{gluetun,qbittorrent,prowlarr,radarr,sonarr,tautulli,portainer,seerr}
 mkdir -p "$DATA_DIR"/torrents/{movies,tv} "$DATA_DIR"/media/{movies,tv}
+# Seerr runs as user 1000 inside its container and must own its config folder
+sudo chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || chown -R 1000:1000 "$CONFIG_DIR/seerr" 2>/dev/null || true
 
 # --- 3. Compose file -------------------------------------------------------
 say "Downloading docker-compose.yml"
@@ -103,6 +105,7 @@ IP="$(hostname -I 2>/dev/null | awk '{print $1}')"; IP="${IP:-localhost}"
 say "Done! Open these in your browser:"
 cat <<DONEEND
   qBittorrent : http://$IP:8080   (temp password: docker logs qbittorrent)
+  Seerr       : http://$IP:5055   (movie/show requests for Plex)
   Prowlarr    : http://$IP:9696
   FlareSolverr: http://$IP:8191   (no UI; used by Prowlarr)
   Radarr      : http://$IP:7878
