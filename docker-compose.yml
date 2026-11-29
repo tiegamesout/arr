@@ -99,6 +99,21 @@ services:
       - 8191:8191
     restart: unless-stopped
 
+  # Seerr = the new merged Overseerr + Jellyseerr (linuxserver/overseerr is deprecated).
+  # Works with Plex. Request movies/shows -> sends them to Radarr/Sonarr.
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    init: true
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_DIR}/seerr:/app/config
+    ports:
+      - 5055:5055
+    restart: unless-stopped
+
   prowlarr:
     image: lscr.io/linuxserver/prowlarr:latest
     container_name: prowlarr
